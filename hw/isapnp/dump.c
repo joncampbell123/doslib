@@ -89,12 +89,15 @@ static int dump_pnp_entry() {
 	return 0;
 }
 
-static void fprintf_devnode_pnp_decode(FILE *fp_raw,unsigned char far *rsc,unsigned char far *rsc_fence,unsigned int liter_limit) {
+/* first_block/last_block index isapnp_config_block_str[]. A PnP BIOS device node holds three blocks
+ * (allocated, possible, compatible IDs). The resource data read from an ISA PnP card is one block
+ * listing the resources the card can use, the "possible" block. */
+static void fprintf_devnode_pnp_decode(FILE *fp_raw,unsigned char far *rsc,unsigned char far *rsc_fence,unsigned int first_block,unsigned int last_block) {
 	struct isapnp_tag tag;
 	unsigned char liter;
 	unsigned int i;
 
-	for (liter=0;liter <= liter_limit;liter++) {
+	for (liter=first_block;liter <= last_block;liter++) {
 		if (!isapnp_read_tag(&rsc,rsc_fence,&tag))
 			break;
 
@@ -122,7 +125,12 @@ static void fprintf_devnode_pnp_decode(FILE *fp_raw,unsigned char far *rsc,unsig
 					} break;
 				case ISAPNP_TAG_IRQ_FORMAT: {
 					struct isapnp_tag_irq_format far *x = (struct isapnp_tag_irq_format far*)tag.data;
-					fprintf(fp_raw,"HTE=%u LTE=%u HTL=%u LTL=%u\n",x->hte,x->lte,x->htl,x->ltl);
+					/* the IRQ information byte is optional: a 2-byte IRQ descriptor (tag 0x22) has none,
+					 * and then the IRQ is high-true edge sensitive (ISA PnP spec 1.0a section 6.2.2.4) */
+					if (tag.len >= 3)
+						fprintf(fp_raw,"HTE=%u LTE=%u HTL=%u LTL=%u\n",x->hte,x->lte,x->htl,x->ltl);
+					else
+						fprintf(fp_raw,"HTE=1 (no information byte, high-true edge)\n");
 					fprintf(fp_raw,"             IRQ lines: ");
 					for (i=0;i < 16;i++) {
 						if (x->irq_mask & (1U << (unsigned int)i))
@@ -320,7 +328,7 @@ static int dump_isa_pnp_bios_devnodes() {
 		};
 
 		/* the three configuration blocks are in this one buffer, one after the other */
-		fprintf_devnode_pnp_decode(fp_raw,devnode_raw + sizeof(*devn),devnode_raw + devn->size,2);
+		fprintf_devnode_pnp_decode(fp_raw,devnode_raw + sizeof(*devn),devnode_raw + devn->size,0,2);
 		fclose(fp_raw);
 	}
 
@@ -463,7 +471,7 @@ static int dump_isa_pnp_device_enum() {
 					fprintf(fp_raw,"    Product ID 0x%08lx '%s'\n\n",*((uint32_t*)vendorid),tmp);
 				}
 
-				fprintf_devnode_pnp_decode(fp_raw,devnode_raw,devnode_raw + i,0);
+				fprintf_devnode_pnp_decode(fp_raw,devnode_raw,devnode_raw + i,1,1);
 				fclose(fp_raw);
 			}
 

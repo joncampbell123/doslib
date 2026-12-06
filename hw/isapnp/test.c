@@ -238,7 +238,11 @@ case ISAPNP_TAG_COMPATIBLE_DEVICE_ID: {
 } break;
 case ISAPNP_TAG_IRQ_FORMAT: {
 	struct isapnp_tag_irq_format far *x = (struct isapnp_tag_irq_format far*)tag.data;
-	sprintf(tmp,"HTE=%u LTE=%u HTL=%u LTL=%u\n",x->hte,x->lte,x->htl,x->ltl);
+	/* no information byte in a 2-byte IRQ descriptor: high-true edge sensitive */
+	if (tag.len >= 3)
+		sprintf(tmp,"HTE=%u LTE=%u HTL=%u LTL=%u\n",x->hte,x->lte,x->htl,x->ltl);
+	else
+		sprintf(tmp,"HTE=1 (no information byte)\n");
 	vga_write(tmp);
 	vga_write("                IRQ: ");
 	for (i=0;i < 16;i++) {
@@ -881,7 +885,11 @@ case ISAPNP_TAG_COMPATIBLE_DEVICE_ID: {
 } break;
 case ISAPNP_TAG_IRQ_FORMAT: {
 	struct isapnp_tag_irq_format far *x = (struct isapnp_tag_irq_format far*)tag.data;
-	sprintf(tmp,"HTE=%u LTE=%u HTL=%u LTL=%u\n",x->hte,x->lte,x->htl,x->ltl);
+	/* no information byte in a 2-byte IRQ descriptor: high-true edge sensitive */
+	if (tag.len >= 3)
+		sprintf(tmp,"HTE=%u LTE=%u HTL=%u LTL=%u\n",x->hte,x->lte,x->htl,x->ltl);
+	else
+		sprintf(tmp,"HTE=1 (no information byte)\n");
 	vga_write(tmp);
 	vga_write("                IRQ: ");
 	for (i=0;i < 16;i++) {
