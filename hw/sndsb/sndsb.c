@@ -368,29 +368,22 @@ int sndsb_init_card(struct sndsb_ctx *cx) {
 	/* OK */
 	cx->dsp_ok = 1;
 
-	/* It seems to me the safest way to know whether or not to read the
-	 * copyright string is to assume anything before DSP version 3.xx
-	 * does not. Sound Blaster 2.0 and earlier don't have one, and
-	 * neither does Sound Blaster Pro (DSP 3.xx). The other reason is
-	 * that some emulation code (Gravis Ultrasound SBOS/MEGA-EM) emulate
-	 * DSP 2.xx or 1.xx and they do not handle the copyright string command
-	 * well at all, in fact, MEGA-EM will halt the system if you try. */
-	if (cx->dsp_vmaj >= 3)
-		sndsb_read_dsp_copyright(cx,cx->dsp_copyright,sizeof(cx->dsp_copyright));
-	else if (cx->dsp_vmaj == 1 || cx->dsp_vmaj == 2) {
 #if !defined(TARGET_PC98)
-		if (gravis_mega_em_detect(&megaem_info)) { // MEGA-EM emulates DSP 1.xx. It can emulate DSP 2.01, but badly
-			cx->mega_em = 1;
-			cx->dsp_autoinit_dma = 0;
-			cx->dsp_autoinit_command = 0;
-		}
-		else if (gravis_sbos_detect() >= 0) { // SBOS only emulates DSP 1.xx
-			cx->sbos = 1;
-			cx->dsp_autoinit_dma = 0;
-			cx->dsp_autoinit_command = 0;
-		}
-#endif
+	if (gravis_mega_em_detect(&megaem_info)) { // MEGA-EM emulates DSP 1.xx. It can emulate DSP 2.01, but badly
+		cx->mega_em = 1;
+		cx->dsp_autoinit_dma = 0;
+		cx->dsp_autoinit_command = 0;
 	}
+	else if (gravis_sbos_detect() >= 0) { // SBOS only emulates DSP 1.xx, but apparently it can return 5.5 depending on whatever was in the hardware registers
+		cx->sbos = 1;
+		cx->dsp_autoinit_dma = 0;
+		cx->dsp_autoinit_command = 0;
+	}
+#endif
+
+	/* Neither SBOS nor MEGA-EM support the copyright string, and in fact MEGA-EM will hang the machine if you try */
+	if (cx->dsp_vmaj >= 3 && !cx->sbos && !cx->mega_em)
+		sndsb_read_dsp_copyright(cx,cx->dsp_copyright,sizeof(cx->dsp_copyright));
 
 	/* Sound Blaster 16 (DSP 4.xx): we read the mixer registers, unless this card was initialized from a PnP device */
 	/* Earlier cards: we have to probe around for it */
