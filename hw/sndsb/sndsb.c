@@ -753,6 +753,9 @@ int sndsb_prepare_dsp_playback(struct sndsb_ctx *cx,unsigned long rate,unsigned 
 	 * is not available, then don't use auto-init DSP commands. */
 	if (!cx->chose_autoinit_dma) cx->chose_autoinit_dsp = 0;
 
+	/* Sound Blaster Live! DOS emulation TSR cannot emulate single-cycle DSP playback with auto-init DMA properly */
+	if (cx->sbemu && !cx->chose_autoinit_dsp) cx->chose_autoinit_dma = 0;
+
 	/* pick the DMA buffer length to be programmed.
 	 * if auto-init, then we can safely give the entire buffer size.
 	 * else, we must match the IRQ interval */
