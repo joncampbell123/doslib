@@ -61,6 +61,7 @@
 #include <hw/8254/8254.h>		/* 8254 timer */
 #include <hw/8259/8259.h>		/* 8259 PIC interrupts */
 #include <hw/sndsb/sndsb.h>
+#include <hw/sndsb/sblive.h>
 #include <hw/dos/doswin.h>
 #include <hw/dos/tgusmega.h>
 #include <hw/dos/tgussbos.h>
@@ -160,9 +161,11 @@ void sndsb_validate_dma_against_8237(struct sndsb_ctx *cx) {
 
 void sndsb_update_capabilities(struct sndsb_ctx *cx) {
 	if (cx->dsp_vmaj >= 4) {
-		/* Highspeed DSP commands don't matter anymore, they're just an alias to older commands */
+		/* On real SB16 hardware, highspeed DSP commands don't matter anymore, they're just an alias to older commands.
+		 * On Sound Blaster Live! hardware with the DOS emulation TSR, highspeed DSP commands still block the DSP during playback, reset required to stop */
 		cx->hispeed_matters = 0;
-		cx->hispeed_blocking = 0;
+		if (cx->sbemu) cx->hispeed_blocking = 1;
+		else cx->hispeed_blocking = 0;
 		/* The DSP is responsive even during hispeed mode, you can nag it then just fine */
 		cx->dsp_nag_hispeed = 1;
 		/* FIXME: At exactly what DSP version did SB16 allow going up to 48KHz?
@@ -338,6 +341,7 @@ int sndsb_init_card(struct sndsb_ctx *cx) {
 	cx->chose_use_dma = 0;
 	cx->vdmsound = 0;
 	cx->mega_em = 0;
+	cx->sbemu = 0;
 	cx->sbos = 0;
 	cx->dsp_ok = 0;
 	cx->mixer_ok = 0;
@@ -379,6 +383,10 @@ int sndsb_init_card(struct sndsb_ctx *cx) {
 		cx->dsp_autoinit_dma = 0;
 		cx->dsp_autoinit_command = 0;
 	}
+
+	/* Sound Blaster Live! DOS emulation TSR has a few quirks that need to be worked around */
+	if (sblive_sbemu_detect() >= 0)
+		cx->sbemu = 1;
 #endif
 
 	/* Neither SBOS nor MEGA-EM support the copyright string, and in fact MEGA-EM will hang the machine if you try */

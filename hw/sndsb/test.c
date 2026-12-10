@@ -330,6 +330,7 @@
 #include <hw/8259/8259.h>		/* 8259 PIC interrupts */
 #include <hw/sndsb/sndsb.h>
 #include <hw/sndsb/sb16asp.h>
+#include <hw/sndsb/sblive.h>
 #include <hw/adlib/adlib.h>
 #include <hw/vga/vgagui.h>
 #include <hw/vga/vgatty.h>
@@ -4894,6 +4895,13 @@ int main(int argc,char **argv) {
 #  endif
 # endif
 #endif
+
+#if !defined(TARGET_PC98)
+	if (sblive_sbemu_detect() > 0) {
+		printf("SBLive! emulation TSR detected\n");
+	}
+#endif
+
 #ifdef ISAPNP
 	if (!init_isa_pnp_bios()) {
 		printf("Cannot init ISA PnP\n");
@@ -5339,7 +5347,7 @@ int main(int argc,char **argv) {
 #endif
 			else if (mitem == &main_menu_help_about) {
 				struct vga_msg_box box;
-				vga_msg_box_create(&box,"Sound Blaster test program v1.6 for DOS\n\n(C) 2008-2026 Jonathan Campbell\nALL RIGHTS RESERVED\n"
+				vga_msg_box_create(&box,"Sound Blaster test program v1.6 for DOS\n\n(C) 2008-2027 Jonathan Campbell\nALL RIGHTS RESERVED\n"
 #if TARGET_MSDOS == 32
 					"32-bit protected mode version"
 #elif defined(__LARGE__)
