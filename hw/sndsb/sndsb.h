@@ -283,6 +283,7 @@ struct sndsb_ctx {
 	uint8_t				is_gallant_sc6600:1;	/* Reveal/Gallant SC6600: DSP v3.5 but supports SB16 commands except for the mixer register configuration stuff */
 	uint8_t				enable_adpcm_autoinit:1;/* Most emulators including DOSBox do not emulate auto-init ADPCM playback */
 	uint8_t				mega_em:1;		/* Gravis MEGA-EM detected, tread very very carefully */
+	uint8_t				sbemu:1;		/* Creative Sound Blaster Live! SB16 emulation */
 	uint8_t				sbos:1;			/* Gravis SBOS */
 	uint8_t				dsp_playing:1;
 	uint8_t				dsp_prepared:1;
