@@ -111,6 +111,12 @@ int sndsb_dsp_out_method_can_do(struct sndsb_ctx * const cx,const unsigned long 
 #endif
 	}
 
+	/* The Sound Blaster Live! emulation TSR silently ignores direct DAC commands */
+	if (cx->sbemu && cx->dsp_play_method == SNDSB_DSPOUTMETHOD_DIRECT) {
+		MSG("SB Live! SB16 emulation does not support Direct DAC playback");
+		return 0;
+	}
+
 # if !(TARGET_MSDOS == 16 && (defined(__SMALL__) || defined(__COMPACT__))) /* this is too much to cram into a small model EXE */
 	cx->reason_not_supported = NULL;
 # endif
