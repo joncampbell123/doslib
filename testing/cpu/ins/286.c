@@ -105,6 +105,7 @@ static unsigned char		c_flagsF;	/* FLAGS bits 12-15 stuck at 1 (8086/186/V20 cla
 static unsigned char		c_shmask;	/* shift count masked to 5 bits */
 static unsigned char		c_necaad;	/* AAD ignores immediate (NEC V20/V30) */
 static unsigned char		c_386;		/* 386 or later */
+static unsigned char		c_family;	/* CPUID family (0: no CPUID) */
 static unsigned char		c_v86;		/* MSW.PE set (virtual 8086 mode) */
 static unsigned char		is8086;		/* plain Intel 8086/8088 */
 static unsigned char		is286p;		/* 286 or later */
@@ -561,6 +562,10 @@ static unsigned shift_ref(int op,int w,unsigned v,unsigned cnt,unsigned fin,unsi
 	unsigned c = cnt,cf = fin & CF,orig,n,i,f;
 
 	if (c_shmask) c &= 31;
+	/* Pentium (CPUID family 5, checked on a Pentium MMX): an 8-bit SHL/SHR by 16 or 24
+	 * sets the flags as a shift by 8 (CF = last bit shifted out at count 8). Family 6 and
+	 * later are not checked on hardware; DOSBox-X treats them as the Pentium */
+	if (c_family >= 5 && !w && (op == SH_SHL || op == SH_SAL || op == SH_SHR) && (c == 16 || c == 24)) c = 8;
 	v &= mask;
 	orig = v;
 	*fm = ARITH;
@@ -644,6 +649,21 @@ static void detect_cpu(void) {
 			go();
 			c_386 = (ro[R_AX] & 0x7000u) ? 1 : 0;
 		}
+	}
+
+	/* 386+: CPUID family, if EFLAGS.ID can be toggled */
+	if (c_386) {
+		setup();
+		EB(7, 0x66,0x9C,0x66,0x58,0x66,0x8B,0xC8);		/* pushfd; pop eax; mov ecx,eax */
+		EB(6, 0x66,0x35,0x00,0x00,0x20,0x00);			/* xor eax,200000h */
+		EB(8, 0x66,0x50,0x66,0x9D,0x66,0x9C,0x66,0x58);		/* push eax; popfd; pushfd; pop eax */
+		EB(7, 0x66,0x51,0x66,0x9D,0x66,0x33,0xC1);		/* push ecx; popfd; xor eax,ecx */
+		EB(8, 0x66,0xA9,0x00,0x00,0x20,0x00,0x74,0x10);		/* test eax,200000h; jz nocpuid */
+		EB(8, 0x66,0xB8,0x01,0x00,0x00,0x00,0x0F,0xA2);		/* mov eax,1; cpuid */
+		EB(8, 0xC1,0xE8,0x08,0x25,0x0F,0x00,0xEB,0x02);		/* shr ax,8; and ax,0Fh; jmp done */
+		EB(2, 0x33,0xC0);					/* nocpuid: xor ax,ax */
+		go();
+		c_family = (unsigned char)ro[R_AX];
 	}
 
 	setup();
@@ -1298,7 +1318,7 @@ static int key_wait = 1;
 
 int main(int argc,char **argv) {
 	unsigned i;
-	char tmp[96];
+	char tmp[160];
 
 	for (i=1;i < (unsigned)argc;i++) {
 		if (!strcmp(argv[i],"-n") || !strcmp(argv[i],"/n") || !strcmp(argv[i],"/N")) key_wait = 0;
@@ -1333,8 +1353,8 @@ int main(int argc,char **argv) {
 	is186p = is8086 ? 0 : 1;
 	sprintf(tmp,"286 CPU instruction test, real mode (%s)",pc98 ? "NEC PC-98" : (ibm_mono ? "IBM PC, mono" : "IBM PC, color"));
 	put_str(0,0,COL_TITLE,tmp);
-	sprintf(tmp,"CPU: %s  [FLAGS 15:12 %s, shift count %s, AAD imm %s]",cpu_name,
-		c_flagsF ? "set" : "clear",c_shmask ? "masked" : "unmasked",c_necaad ? "ignored" : "used");
+	sprintf(tmp,"CPU: %s  [FLAGS 15:12 %s, shift count %s, AAD imm %s, CPUID family %u]",cpu_name,
+		c_flagsF ? "set" : "clear",c_shmask ? "masked" : "unmasked",c_necaad ? "ignored" : "used",(unsigned)c_family);
 	put_str(0,1,COL_NORM,tmp);
 	if (logf) {
 		fprintf(logf,"286 CPU instruction test (real mode), %s\n",pc98 ? "NEC PC-98" : "IBM PC");

@@ -881,7 +881,7 @@ static const unsigned short v16[16] = {
 /* ================================================================ REAL MODE TESTS */
 
 /* ---- CPU identification: AC (486+) and ID (CPUID) flags */
-static unsigned char c_486 = 0,c_cpuid = 0;
+static unsigned char c_486 = 0,c_cpuid = 0,c_family = 0;
 
 static int flag_toggles(unsigned long bit) {
 	setup32();
@@ -907,6 +907,7 @@ static void t_cpu386(void) {
 		memcpy(vendor,&O.ebx,4); memcpy(vendor+4,&O.edx,4); memcpy(vendor+8,&O.ecx,4); vendor[12] = 0;
 		setup32(); I.eax = 1; EB(2, 0x0F,0xA2); go32();
 		info("CPUID vendor \"%s\" family %lu model %lu stepping %lu",vendor,(O.eax >> 8) & 15ul,(O.eax >> 4) & 15ul,O.eax & 15ul);
+		c_family = (unsigned char)((O.eax >> 8) & 15ul);
 	}
 	end();
 }
@@ -2645,7 +2646,8 @@ static void g_limits(void) {
 }
 
 /* ---- a limit of FFFFFFFFh is not checked: an access that wraps past 4GB does not fault
- *      (seen on real 386 hardware), while any smaller limit is enforced */
+ *      (seen on real 386 hardware), while any smaller limit is enforced. A Pentium (CPUID
+ *      family 5, checked on a Pentium MMX) does check it: a dword at FFFFFFFEh raises #GP(0) */
 static void g_limit4g(void) {
 	unsigned c[8],n = 0,a[8];
 	unsigned long w0;
@@ -2665,12 +2667,19 @@ static void g_limit4g(void) {
 
 	if (pm_go()) {
 		w0 = (unsigned long)tbuf[0] | ((unsigned long)tbuf[1] << 8) | ((unsigned long)tbuf[2] << 16) | ((unsigned long)tbuf[3] << 24);
-		pm_what = "limit FFFFFFFFh, B=1: dword at FFFFFFFEh (no #GP, wraps)";
-		if (ex_ok(c[0])) ex_eq("EAX",res[c[0]].eax,w0);
-		pm_what = "limit FFFFFFFFh, B=0: dword at FFFFFFFEh (no #GP, wraps)";
-		if (ex_ok(c[1])) ex_eq("EAX",res[c[1]].eax,w0);
-		pm_what = "limit FFFFFFFFh, 16-bit code with 67h: dword at FFFFFFFEh";
-		if (ex_ok(c[2])) ex_eq("EAX",res[c[2]].eax,w0);
+		if (c_family == 5) {
+			pm_what = "limit FFFFFFFFh, B=1: dword at FFFFFFFEh (#GP on Pentium)";	ex_fault(c[0],13,0,a[0]);
+			pm_what = "limit FFFFFFFFh, B=0: dword at FFFFFFFEh (#GP on Pentium)";	ex_fault(c[1],13,0,a[1]);
+			pm_what = "limit FFFFFFFFh, 16-bit code with 67h: dword at FFFFFFFEh (#GP on Pentium)"; ex_fault(c[2],13,0,a[2]);
+		}
+		else {
+			pm_what = "limit FFFFFFFFh, B=1: dword at FFFFFFFEh (no #GP, wraps)";
+			if (ex_ok(c[0])) ex_eq("EAX",res[c[0]].eax,w0);
+			pm_what = "limit FFFFFFFFh, B=0: dword at FFFFFFFEh (no #GP, wraps)";
+			if (ex_ok(c[1])) ex_eq("EAX",res[c[1]].eax,w0);
+			pm_what = "limit FFFFFFFFh, 16-bit code with 67h: dword at FFFFFFFEh";
+			if (ex_ok(c[2])) ex_eq("EAX",res[c[2]].eax,w0);
+		}
 		pm_what = "limit FFFFEFFFh: dword at FFFFEFFEh";	ex_fault(c[3],13,0,a[3]);
 		pm_what = "limit FFFFEFFFh: byte at FFFFEFFFh";	if (ex_ok(c[4])) ex_eq("AL",res[c[4]].eax & 0xFF,tbuf[1]);
 		pm_what = "limit FFFFh: word at FFFFh (enforced on 386)"; ex_fault(c[5],13,0,a[5]);
