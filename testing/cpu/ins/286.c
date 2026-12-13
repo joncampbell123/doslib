@@ -1161,7 +1161,8 @@ static void wrap_fill(void) {
 }
 
 /* push ds; mov ds,cx; <instruction>; pop ds. A fault resumes at the POP DS.
- * expect_fault: 1 = #GP (386+), 0 = no #GP (8086/80186), 2 = report only (286, see t_segwrap) */
+ * expect_fault: 1 = #GP (386+), 0 = no #GP (8086/80186), 2 = report only (286, see t_segwrap),
+ * 3 = probe: no check, no report (x_cnt and ro[] tell the caller what happened) */
 static void wrap_case(const char *what,unsigned n,const unsigned char *code,int expect_fault) {
 	unsigned s,i;
 
@@ -1188,10 +1189,44 @@ static void wrap_case(const char *what,unsigned n,const unsigned char *code,int 
 	else if (expect_fault == 0) {
 		if (!checkm(x_cnt == 0)) failm("%s: unexpected #GP",what);
 	}
-	else {
+	else if (expect_fault == 2) {
 		if (x_cnt) info("%s: #GP",what);
 		else info("%s: no #GP (limit FFFFh not checked?)",what);
 	}
+}
+
+/* 386+ in real mode: DOS may run with DS and ES limits above FFFFh ("flat real mode": HIMEM.SYS
+ * or the BIOS POST leave the segment limits at 4GB, as seen on a Pentium MMX laptop), and then a
+ * word at FFFFh does not fault. Give DS and ES 64KB limits again: enter protected mode, load both
+ * with a 64KB data descriptor, return to real mode (a real mode segment load keeps the limit).
+ * No far jumps: CS keeps its real mode cache while PE is set for those few instructions */
+static unsigned char pml_data[8*2 + 6 + 6];	/* GDT (null, data), GDTR, saved GDTR */
+
+static void seg_limits_64k(void) {
+	unsigned char __far *d = (unsigned char __far*)pml_data;
+	unsigned long gdt = ((unsigned long)FP_SEG(d) << 4ul) + (unsigned long)FP_OFF(d);
+	unsigned o = FP_OFF(d);
+
+	_fmemset(d,0,sizeof(pml_data));
+	d[8+0] = 0xFF; d[8+1] = 0xFF; d[8+5] = 0x93;		/* selector 08h: data, base 0, limit FFFFh */
+	d[16+0] = 15; d[16+1] = 0;				/* GDTR: limit, 24-bit base */
+	d[16+2] = (unsigned char)gdt; d[16+3] = (unsigned char)(gdt >> 8ul); d[16+4] = (unsigned char)(gdt >> 16ul);
+
+	setup();
+	ri[R_CX] = FP_SEG(d);
+	EB(4, 0x1E,0x8E,0xD9,0xFA);				/* push ds; mov ds,cx; cli */
+	EB(3, 0x0F,0x01,0x06); EW(o+22);			/* sgdt [saved] */
+	EB(3, 0x0F,0x01,0x16); EW(o+16);			/* lgdt [gdtr] */
+	EB(5, 0x0F,0x20,0xC0,0x0C,0x01);			/* mov eax,cr0; or al,1 */
+	EB(3, 0x0F,0x22,0xC0);					/* mov cr0,eax: protected mode */
+	EB(3, 0xBB,0x08,0x00);					/* mov bx,8 */
+	EB(4, 0x8E,0xDB,0x8E,0xC3);				/* mov ds,bx; mov es,bx */
+	EB(2, 0x24,0xFE);					/* and al,FEh */
+	EB(3, 0x0F,0x22,0xC0);					/* mov cr0,eax: real mode */
+	EB(2, 0x8E,0xD9);					/* mov ds,cx */
+	EB(3, 0x0F,0x01,0x16); EW(o+22);			/* lgdt [saved] */
+	EB(2, 0x1F,0xFB);					/* pop ds; sti */
+	go();
 }
 
 static void t_segwrap(void) {
@@ -1210,6 +1245,13 @@ static void t_segwrap(void) {
 	if (_dos_allocmem(0x1001,&wrap_seg) != 0) { skip("cannot allocate 64KB"); end(); return; }
 
 	wrap_fill();
+	if (c_386) {
+		setup(); ri[R_BX] = 0xFFFF; wrap_case("probe",2,c0,3);
+		if (!x_cnt) {
+			info("DS limit above FFFFh (flat real mode, AX=%04X): reloading DS/ES with 64KB limits",ro[R_AX]);
+			seg_limits_64k();
+		}
+	}
 	setup(); ri[R_BX] = 0xFFFF; wrap_case("8B 07 mov ax,[FFFF]",2,c0,f);
 	if (x_cnt) info("word access at FFFFh raises #GP");
 	else if (ro[R_AX] == 0x1122) info("word access at FFFFh wraps to offset 0000h");
