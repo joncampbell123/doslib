@@ -10,7 +10,8 @@ Programs (each writes its results to <NAME>.TXT, -n skips the final key wait):
   8086.EXE   8086/8088 and later, real mode
   286.EXE    286 real mode
   286P.EXE   286 protected mode
-  386.EXE    386 real, protected and virtual 8086 mode
+  386.EXE    386 real, protected and virtual 8086 mode, and VME/PVI on CPUs
+             that have them
   MMX.EXE    MMX instructions (Pentium MMX and later): every instruction
              against C reference models, MMX/FPU register aliasing and tag
              word, CR0.EM/TS, prefixes, undefined encodings. Passes all

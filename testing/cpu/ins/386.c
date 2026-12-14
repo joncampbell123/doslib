@@ -24,6 +24,9 @@
  *   V86 mode:    entry with IRETD, exit through interrupts, the stack frame,
  *                IOPL sensitive instructions, the I/O bitmap, and the
  *                instructions that are not allowed.
+ *   VME/PVI:     (CPUs with VME) the virtual interrupt flag for CLI/STI/
+ *                PUSHF/POPF/IRET in V86 mode, the interrupt redirection
+ *                bitmap, and CR4.PVI at ring 3.
  *   Unreal mode: segment limits kept after returning to real mode.
  *   4GB limit:   a segment limit of FFFFFFFFh is not checked (an access that
  *                wraps past 4GB does not fault), any smaller limit is.
@@ -882,6 +885,7 @@ static const unsigned short v16[16] = {
 
 /* ---- CPU identification: AC (486+) and ID (CPUID) flags */
 static unsigned char c_486 = 0,c_cpuid = 0,c_family = 0;
+static unsigned long c_feat = 0;		/* CPUID leaf 1 EDX */
 
 static int flag_toggles(unsigned long bit) {
 	setup32();
@@ -908,6 +912,7 @@ static void t_cpu386(void) {
 		setup32(); I.eax = 1; EB(2, 0x0F,0xA2); go32();
 		info("CPUID vendor \"%s\" family %lu model %lu stepping %lu",vendor,(O.eax >> 8) & 15ul,(O.eax >> 4) & 15ul,O.eax & 15ul);
 		c_family = (unsigned char)((O.eax >> 8) & 15ul);
+		c_feat = O.edx;
 	}
 	end();
 }
@@ -1871,6 +1876,8 @@ static void t_486(void) {
 #define V_INT286	0x43		/* 286 interrupt gate to the 16-bit handler */
 #define V_EXIT0		0x44		/* DPL 0: ring 3 code faults back to ring 0 through it */
 #define V_EXIT3		0x45		/* DPL 3: V86 code leaves through it (IOPL 3) */
+#define V_VMENR		0x46		/* VME: not redirected (DPL 0 gate) */
+#define V_VMERD		0x47		/* VME: redirected to the real mode vector table */
 #define V_BEYOND	0x4A
 #define IDT_SMALL_N	0x48
 
@@ -1886,7 +1893,8 @@ struct desc {
 static struct desc		gdt[GDT_N];
 static struct desc		idt[IDT_N];
 static unsigned short		gdtr[3],idtr[3],idtr_small[3],idtr_zero[3],idtr_rm[3];
-static unsigned char		tss0[104+129];
+static unsigned char		tss0[104+32+129];	/* + VME interrupt redirection bitmap at 104, I/O bitmap at 136 */
+#define TSS0_IOB		(104+32)
 static unsigned char		tss1[104];
 static unsigned long		stk0[512],stk1[64],stk3[256];
 static unsigned char		tbuf[512];
@@ -1912,6 +1920,7 @@ static unsigned long		pm_cur_res,pm_saved_esp,pm_case,pm_xtotal;
 static struct { unsigned long off; unsigned short sel; } pm_recover;
 static unsigned char		pm_done;
 static unsigned char		pm_unreal = 0;	/* leave FS with a 4GB limit when returning to real mode */
+static unsigned char		pm_cr4clr = 0;	/* clear CR4.VME/PVI on the way out (VME group) */
 
 #define PMCODE_SIZE	12288
 static unsigned char __far	pmcode[PMCODE_SIZE];
@@ -2114,6 +2123,7 @@ static void pm_begin(void) {
 	exit_off = pc();
 	pfix32(to_exit,(unsigned long)exit_off - (unsigned long)(FP_OFF(to_exit) - FP_OFF(pmcode) + 4u));
 	PB(3, 0x0F,0x20,0xC0); P(0x25); PD(0x7FFFFFFFul); PB(3, 0x0F,0x22,0xC0);
+	if (pm_cr4clr) { PB(3, 0x0F,0x20,0xE0); P(0x25); PD(0xFFFFFFFCul); PB(3, 0x0F,0x22,0xE0); }	/* CR4 &= ~3 */
 	PB(2, 0x31,0xC0); PB(3, 0x0F,0x22,0xD8); PB(3, 0x0F,0x23,0xF8); PB(2, 0x0F,0x06);
 	P(0xEA); PD(pc() + 6u); PW(S_C16);
 	/* 16-bit code from here */
@@ -2261,9 +2271,12 @@ static void pm_tables(void) {
 	memset(tss0,0,sizeof(tss0));
 	tssd(tss0,TSS_ESP0,DOFF(stk0[500]));
 	tssd(tss0,TSS_SS0,S_S32);
-	*((unsigned short*)(tss0 + TSS_IOMAP)) = 104;
-	memset(tss0 + 104,0xFF,129);
-	tss0[104 + (io_ok_port >> 3)] &= (unsigned char)~(1u << (io_ok_port & 7));
+	*((unsigned short*)(tss0 + TSS_IOMAP)) = TSS0_IOB;
+	memset(tss0 + 104,0xFF,32);				/* VME: no interrupt redirected but 03h and 47h */
+	tss0[104 + (3 >> 3)] &= (unsigned char)~(1u << (3 & 7));
+	tss0[104 + (V_VMERD >> 3)] &= (unsigned char)~(1u << (V_VMERD & 7));
+	memset(tss0 + TSS0_IOB,0xFF,129);
+	tss0[TSS0_IOB + (io_ok_port >> 3)] &= (unsigned char)~(1u << (io_ok_port & 7));
 
 	/* TSS1: task switch target */
 	memset(tss1,0,sizeof(tss1));
@@ -2667,10 +2680,10 @@ static void g_limit4g(void) {
 
 	if (pm_go()) {
 		w0 = (unsigned long)tbuf[0] | ((unsigned long)tbuf[1] << 8) | ((unsigned long)tbuf[2] << 16) | ((unsigned long)tbuf[3] << 24);
-		if (c_family == 5) {
-			pm_what = "limit FFFFFFFFh, B=1: dword at FFFFFFFEh (#GP on Pentium)";	ex_fault(c[0],13,0,a[0]);
-			pm_what = "limit FFFFFFFFh, B=0: dword at FFFFFFFEh (#GP on Pentium)";	ex_fault(c[1],13,0,a[1]);
-			pm_what = "limit FFFFFFFFh, 16-bit code with 67h: dword at FFFFFFFEh (#GP on Pentium)"; ex_fault(c[2],13,0,a[2]);
+		if (c_family == 5 || c_family == 6) {
+			pm_what = "limit FFFFFFFFh, B=1: dword at FFFFFFFEh (#GP on Pentium and P6)";	ex_fault(c[0],13,0,a[0]);
+			pm_what = "limit FFFFFFFFh, B=0: dword at FFFFFFFEh (#GP on Pentium and P6)";	ex_fault(c[1],13,0,a[1]);
+			pm_what = "limit FFFFFFFFh, 16-bit code with 67h: dword at FFFFFFFEh (#GP on Pentium and P6)"; ex_fault(c[2],13,0,a[2]);
 		}
 		else {
 			pm_what = "limit FFFFFFFFh, B=1: dword at FFFFFFFEh (no #GP, wraps)";
@@ -3039,6 +3052,160 @@ static void g_v86iopl(void) {
 	end();
 }
 
+/* ---- VME and PVI (Pentium): CR4.VME virtual interrupt flag in V86 mode, the interrupt
+ * redirection bitmap in the TSS, CR4.PVI at ring 3. Each case leaves with HLT (#GP(0)). */
+#define EF_VIF		0x00080000ul
+#define EF_VIP		0x00100000ul
+
+static void p_cr4(unsigned long bits) {		/* CR4 = (CR4 & ~3) | bits */
+	PB(3, 0x0F,0x20,0xE0); P(0x25); PD(0xFFFFFFFCul); P(0x0D); PD(bits); PB(3, 0x0F,0x22,0xE0);
+}
+
+/* ring 0 -> V86 mode with the given EFLAGS (VM added), at the code that follows */
+static void p_to_v86f(unsigned long efl) {
+	P(0x68); PD(0); P(0x68); PD(0);
+	P(0x68); PD(dgroup); P(0x68); PD(dgroup); P(0x68); PD(dgroup);
+	P(0x68); PD(DOFF(stk3[240]));
+	P(0x68); PD(efl | 0x00020002ul);
+	P(0x68); PD(FP_SEG(pmcode));
+	P(0x68); PD((unsigned long)FP_OFF(pmcode) + pc() + 5u);
+	P(0xCF);
+}
+
+/* ring 0 -> ring 3 (32-bit code) with IRETD and the given EFLAGS, at the code that follows */
+static void p_to_ring3f(unsigned long esp3,unsigned long efl) {
+	P(0x68); PD(S_D3|3);
+	P(0x68); PD(esp3);
+	P(0x68); PD(efl | 2ul);
+	P(0x68); PD(S_C32_3|3);
+	P(0x68); PD(pc() + 5u);
+	P(0xCF);
+}
+
+static unsigned long vme_fl(unsigned i) { return res[i].w[3]; }	/* EFLAGS in the #GP frame */
+
+static void vme_flags(const char *what,unsigned i,unsigned long mask,unsigned long exp) {
+	ex_eq(what,vme_fl(i) & mask,exp);
+}
+
+static void g_vme(void) {
+	unsigned c[32],a[32],n = 0,hv,hvh,i;
+	unsigned long sp0 = DOFF(stk3[240]),sp3 = DOFF(stk3[200]);
+	unsigned long __far *ivt = (unsigned long __far*)MK_FP(0,0);
+	unsigned long ivt3,ivt47;
+	const unsigned long FM = EF_VIP|EF_VIF|0x3000ul|0x0200ul|0x0100ul;	/* VIP VIF IOPL IF TF */
+
+	begin("VME");
+	if (!(c_feat & 2ul)) {
+		skip("CPU without VME (CPUID leaf 1 EDX bit 1)");
+		end();
+		return;
+	}
+	pm_cr4clr = 1;
+	pm_begin();
+
+	/* V86 handler for redirected interrupts: AX BX CX = IP CS FLAGS pushed, then HLT */
+	P(0xE9); PD(12);
+	hv = pc();
+	PB(11, 0x8B,0xEC,0x8B,0x46,0x00,0x8B,0x5E,0x02,0x8B,0x4E,0x04); hvh = pc(); P(0xF4);
+
+#define VCASE(cr4,efl) case_begin(); c[n] = ncase-1; p_cr4(cr4); p_to_v86f(efl)
+#define RCASE(cr4,efl) case_begin(); c[n] = ncase-1; p_cr4(cr4); p_to_ring3f(sp3,efl)
+#define HLT() P(0xF4); case_rec()
+	/* 0 */ VCASE(1,EF_VIF); P(0xFA); a[n++] = pc(); HLT();				/* cli */
+	/* 1 */ VCASE(1,0); P(0xFB); a[n++] = pc(); HLT();					/* sti */
+	/* 2 */ VCASE(1,EF_VIP); a[n++] = pc(); P(0xFB); HLT();				/* sti, VIP */
+	/* 3 */ VCASE(1,EF_VIF|0x801ul); PB(2, 0x9C,0x58); a[n++] = pc(); HLT();	/* pushf; pop ax */
+	/* 4 */ VCASE(1,0x001ul); PB(2, 0x9C,0x58); a[n++] = pc(); HLT();
+	/* 5 */ VCASE(1,0); a[n++] = pc(); PB(2, 0x66,0x9C); HLT();				/* pushfd */
+	/* 6 */ VCASE(1,0); P(0x68); PW(0x3601); P(0x9D); a[n++] = pc(); HLT();		/* popf IF DF CF IOPL */
+	/* 7 */ VCASE(1,0); P(0x68); PW(0x0100); a[n++] = pc(); P(0x9D); HLT();		/* popf TF */
+	/* 8 */ VCASE(1,EF_VIP); P(0x68); PW(0x0200); a[n++] = pc(); P(0x9D); HLT();	/* popf IF, VIP */
+	/* 9 */ VCASE(1,EF_VIP); P(0x68); PW(0x0001); P(0x9D); a[n++] = pc(); HLT();	/* popf IF=0, VIP */
+	/* 10 */ VCASE(1,0); PB(3, 0x66,0x6A,0x00); a[n++] = pc(); PB(2, 0x66,0x9D); HLT();	/* popfd */
+	/* 11 */ VCASE(1,0); P(0x68); PW(0x0201); P(0x0E); P(0x68); PW(v86ip(pc() + 3u)); P(0xCF); a[n++] = pc(); HLT();	/* iret */
+	/* 12 */ VCASE(1,0); P(0x68); PW(0x0100); P(0x0E); P(0x68); PW(v86ip(pc() + 3u)); a[n++] = pc(); P(0xCF); HLT();	/* iret TF */
+	/* 13 */ VCASE(1,0); a[n++] = pc(); PB(2, 0x66,0xCF); HLT();				/* iretd */
+	/* 14 */ VCASE(1,EF_VIF|1ul); PB(2, 0xCD,V_VMERD); a[n++] = pc(); case_rec();	/* int 47h redirected */
+	/* 15 */ VCASE(1,0x3000ul|EF_VIF|1ul); PB(2, 0xCD,V_VMERD); a[n++] = pc(); case_rec();	/* same, IOPL 3 */
+	/* 16 */ VCASE(1,EF_VIF); a[n++] = pc(); PB(2, 0xCD,V_VMENR); HLT();		/* int 46h not redirected */
+	/* 17 */ VCASE(1,0x3000ul); PB(2, 0xCD,V_INTG3); a[n++] = pc(); HLT();		/* int 42h, IOPL 3: IDT */
+	/* 18 */ VCASE(1,EF_VIF); a[n++] = pc(); P(0xCC); HLT();				/* int3 (03h redirected in the bitmap) */
+	/* 19 */ VCASE(1,0x3000ul|EF_VIF); P(0xFA); a[n++] = pc(); HLT();			/* cli, IOPL 3 */
+	/* 20 */ VCASE(0,EF_VIF); a[n++] = pc(); P(0xFA); HLT();				/* cli, VME off */
+	/* 21 */ RCASE(2,EF_VIF); P(0xFA); a[n++] = pc(); HLT();				/* PVI cli */
+	/* 22 */ RCASE(2,0); P(0xFB); a[n++] = pc(); HLT();					/* PVI sti */
+	/* 23 */ RCASE(2,EF_VIP); a[n++] = pc(); P(0xFB); HLT();				/* PVI sti, VIP */
+	/* 24 */ RCASE(2,EF_VIF); PB(2, 0x9C,0x58); a[n++] = pc(); HLT();			/* PVI pushfd */
+	/* 25 */ RCASE(2,0); P(0x68); PD(0x0201ul); P(0x9D); a[n++] = pc(); HLT();	/* PVI popfd IF */
+	/* 26 */ RCASE(0,EF_VIF); a[n++] = pc(); P(0xFA); HLT();				/* ring 3 cli, PVI off */
+	/* 27 */ RCASE(1,EF_VIF); a[n++] = pc(); P(0xFA); HLT();				/* ring 3 cli, VME only */
+	/* 28 */ VCASE(1,EF_VIF|EF_VIP); a[n++] = pc(); P(0x90); HLT();			/* VIF and VIP set on entry */
+	/* 29 */ VCASE(0,EF_VIF|EF_VIP); P(0x90); a[n++] = pc(); HLT();			/* same, VME off */
+	/* 30 */ VCASE(1,0x3000ul|EF_VIF|EF_VIP); P(0x90); a[n++] = pc(); HLT();		/* same, IOPL 3 (faults too) */
+	/* 31 */ RCASE(2,EF_VIF|EF_VIP); a[n++] = pc(); P(0x90); HLT();			/* same, PVI ring 3 */
+#undef VCASE
+#undef RCASE
+#undef HLT
+
+	/* the redirected vectors 03h and 47h point to the V86 handler */
+	ivt3 = ivt[3]; ivt47 = ivt[V_VMERD];
+	ivt[3] = ivt[V_VMERD] = ((unsigned long)FP_SEG(pmcode) << 16ul) | (unsigned long)v86ip(hv);
+	i = pm_go();
+	ivt[3] = ivt3; ivt[V_VMERD] = ivt47;
+	pm_cr4clr = 0;
+
+	if (i) {
+		struct pmres *r;
+#define V86(k) v86ip(a[k])
+		pm_what = "VME cli";		if (ex_fault(c[0],13,0,V86(0))) vme_flags("EFLAGS",c[0],FM,0);
+		pm_what = "VME sti";		if (ex_fault(c[1],13,0,V86(1))) vme_flags("EFLAGS",c[1],FM,EF_VIF);
+		pm_what = "VME sti with VIP";	if (ex_fault(c[2],13,0,V86(2))) vme_flags("EFLAGS",c[2],FM,EF_VIP);
+		pm_what = "VME pushf, VIF 1";	if (ex_fault(c[3],13,0,V86(3))) ex_eq("pushed FLAGS",res[c[3]].eax & 0xFFFFul,0x3A03ul);
+		pm_what = "VME pushf, VIF 0";	if (ex_fault(c[4],13,0,V86(4))) ex_eq("pushed FLAGS",res[c[4]].eax & 0xFFFFul,0x3003ul);
+		pm_what = "VME pushfd";		ex_fault(c[5],13,0,V86(5));
+		pm_what = "VME popf IF=1";	if (ex_fault(c[6],13,0,V86(6))) vme_flags("EFLAGS",c[6],FM|0x401ul,EF_VIF|0x401ul);
+		pm_what = "VME popf TF=1";	if (ex_fault(c[7],13,0,V86(7))) { vme_flags("EFLAGS",c[7],FM,0); ex_eq("SP",res[c[7]].w[4],sp0 - 2ul); }
+		pm_what = "VME popf IF=1, VIP";	if (ex_fault(c[8],13,0,V86(8))) { vme_flags("EFLAGS",c[8],FM,EF_VIP); ex_eq("SP",res[c[8]].w[4],sp0 - 2ul); }
+		pm_what = "VME popf IF=0, VIP";	if (ex_fault(c[9],13,0,V86(9))) vme_flags("EFLAGS",c[9],FM|1ul,EF_VIP|1ul);
+		pm_what = "VME popfd";		ex_fault(c[10],13,0,V86(10));
+		pm_what = "VME iret";		if (ex_fault(c[11],13,0,V86(11))) { vme_flags("EFLAGS",c[11],FM|1ul,EF_VIF|1ul); ex_eq("SP",res[c[11]].w[4],sp0); }
+		pm_what = "VME iret TF=1";	if (ex_fault(c[12],13,0,V86(12))) { vme_flags("EFLAGS",c[12],FM,0); ex_eq("SP",res[c[12]].w[4],sp0 - 6ul); }
+		pm_what = "VME iretd";		ex_fault(c[13],13,0,V86(13));
+		for (i=14;i <= 15;i++) {
+			pm_what = (i == 14) ? "VME int 47h redirected" : "VME int 47h redirected, IOPL 3";
+			r = &res[c[i]];
+			if (ex_fault(c[i],13,0,v86ip(hvh))) {
+				ex_eq("pushed IP",r->eax & 0xFFFFul,V86(i));
+				ex_eq("pushed CS",r->ebx & 0xFFFFul,FP_SEG(pmcode));
+				ex_eq("pushed FLAGS",r->ecx & 0xFFFFul,(i == 14) ? 0x3203ul : 0x3003ul);
+				ex_eq("SP",r->w[4],sp0 - 6ul);
+				vme_flags("EFLAGS",c[i],FM,(i == 14) ? 0ul : (0x3000ul|EF_VIF));
+			}
+		}
+		pm_what = "VME int 46h not redirected";	ex_fault(c[16],13,0,V86(16));
+		pm_what = "VME int 42h, IOPL 3";
+		if (ex_fault(c[17],13,0,V86(17))) { ex_eq("handler calls",res[c[17]].hcnt,1); ex_eq("ESI",res[c[17]].esi,0x42424242ul); }
+		pm_what = "VME int3";		ex_fault(c[18],13,3*8+2,V86(18));
+		pm_what = "VME cli, IOPL 3";	if (ex_fault(c[19],13,0,V86(19))) vme_flags("EFLAGS",c[19],FM,0x3000ul|EF_VIF);
+		pm_what = "cli, VME off";	ex_fault(c[20],13,0,V86(20));
+		pm_what = "PVI cli";		if (ex_fault(c[21],13,0,a[21])) vme_flags("EFLAGS",c[21],FM,0);
+		pm_what = "PVI sti";		if (ex_fault(c[22],13,0,a[22])) vme_flags("EFLAGS",c[22],FM,EF_VIF);
+		pm_what = "PVI sti with VIP";	if (ex_fault(c[23],13,0,a[23])) vme_flags("EFLAGS",c[23],FM,EF_VIP);
+		pm_what = "PVI pushfd";		if (ex_fault(c[24],13,0,a[24])) ex_eq("pushed EFLAGS",res[c[24]].eax & 0x003FFFFFul,EF_VIF|2ul);
+		pm_what = "PVI popfd IF";	if (ex_fault(c[25],13,0,a[25])) vme_flags("EFLAGS",c[25],FM|1ul,1ul);
+		pm_what = "ring 3 cli, PVI off"; ex_fault(c[26],13,0,a[26]);
+		pm_what = "ring 3 cli, VME only"; ex_fault(c[27],13,0,a[27]);
+		/* VIF=VIP=1 with the virtual flags in use: #GP(0) before the first instruction */
+		pm_what = "VME entry with VIF and VIP";	if (ex_fault(c[28],13,0,V86(28))) vme_flags("EFLAGS",c[28],FM,EF_VIF|EF_VIP);
+		pm_what = "entry with VIF and VIP, VME off"; ex_fault(c[29],13,0,V86(29));
+		pm_what = "VME entry with VIF and VIP, IOPL 3"; ex_fault(c[30],13,0,V86(30) - 1u);
+		pm_what = "PVI entry with VIF and VIP"; if (ex_fault(c[31],13,0,a[31])) vme_flags("EFLAGS",c[31],FM,EF_VIF|EF_VIP);
+#undef V86
+	}
+	end();
+}
+
 /* ---- V86 mode I/O: the I/O bitmap decides, IOPL does not */
 static void g_v86io(void) {
 	unsigned c[4],a[4];
@@ -3189,6 +3356,7 @@ int main(int argc,char **argv) {
 			g_v86();
 			g_v86iopl();
 			g_v86io();
+			g_vme();
 			g_unreal();
 			unhook_rm();
 			if (pg_seg) _dos_freemem(pg_seg);
