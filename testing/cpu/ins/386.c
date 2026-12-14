@@ -1866,7 +1866,8 @@ static void t_486(void) {
 #define S_W32		0x90		/* data, B=1, G=1, limit 4GB, base = tbuf+2: offset FFFFFFFEh wraps to tbuf */
 #define S_W16		0x98		/* same with B=0 */
 #define S_WM		0xA0		/* data, B=1, G=1, limit FFFFEFFFh, base = tbuf+1002h: offset FFFFEFFEh = tbuf */
-#define GDT_N		21
+#define S_TSS2		0xA8		/* 386 TSS, VME task switch target */
+#define GDT_N		22
 #define S_BEYOND	0x01F8
 
 #define IDT_N		0x50
@@ -1896,6 +1897,7 @@ static unsigned short		gdtr[3],idtr[3],idtr_small[3],idtr_zero[3],idtr_rm[3];
 static unsigned char		tss0[104+32+129];	/* + VME interrupt redirection bitmap at 104, I/O bitmap at 136 */
 #define TSS0_IOB		(104+32)
 static unsigned char		tss1[104];
+static unsigned char		tss2[104];
 static unsigned long		stk0[512],stk1[64],stk3[256];
 static unsigned char		tbuf[512];
 static unsigned long		sx_save[4];
@@ -2259,6 +2261,7 @@ static void pm_tables(void) {
 	set_seg(&gdt[S_W32>>3],tl + 2ul,0xFFFFF,0x92,0xC);
 	set_seg(&gdt[S_W16>>3],tl + 2ul,0xFFFFF,0x92,0x8);
 	set_seg(&gdt[S_WM>>3],tl + 0x1002ul,0xFFFFE,0x92,0xC);
+	set_seg(&gdt[S_TSS2>>3],lin(tss2),sizeof(tss2)-1,0x89,0x0);
 
 	for (v=0;v < IDT_N;v++) set_gate(&idt[v],S_C32,stub_off[v],0x8E,0);
 	set_gate(&idt[V_INTG],S_C32,h40_off,0x8E,0);
@@ -3206,6 +3209,141 @@ static void g_vme(void) {
 	end();
 }
 
+/* ---- VME with a task switch and with paging: VIF and VIP both set after a task switch to a
+ * V86 task (CR4.VME) or a ring 3 task (CR4.PVI), with JMP and with a nested IRET; the redirected
+ * INT reading the V86 vector table through paging (remapped and supervisor page 0) */
+static unsigned vme2_hv2;
+
+/* TSS2: the V86 or ring 3 task, written by the ring 0 code of the case */
+static void p_tss2(unsigned o,unsigned long v) {
+	p_movmem(DOFF(tss2) + o,v);
+}
+
+/* TR = TSS0 again (TSS0 and TSS2 available), TSS2 set up for a task at efl */
+static void p_vme_task(unsigned long cr4,unsigned long efl,unsigned v86,unsigned ip) {
+	unsigned s;
+
+	PB(2, 0xC6,0x05); PD(DOFF(gdt) + S_TSS0 + 5u); P(0x89);
+	PB(2, 0xC6,0x05); PD(DOFF(gdt) + S_TSS2 + 5u); P(0x89);
+	PB(2, 0x66,0xB8); PW(S_TSS0); PB(3, 0x0F,0x00,0xD8);		/* ltr ax */
+	p_cr4(cr4);
+	p_tss2(TSS_ESP0,DOFF(stk0[500])); p_tss2(TSS_SS0,S_S32);
+	PB(3, 0x0F,0x20,0xD8); P(0xA3); PD(DOFF(tss2) + TSS_CR3);	/* CR3 of this task */
+	p_tss2(TSS_EFL,efl | 2ul | (v86 ? 0x00020000ul : 0ul));
+	p_tss2(TSS_EIP,ip);
+	p_tss2(TSS_ESP,v86 ? DOFF(stk3[240]) : DOFF(stk3[200]));
+	for (s=0;s < 6;s++) {
+		static const unsigned o[6] = { TSS_ES,TSS_CS,TSS_SS,TSS_DS,TSS_FS,TSS_GS };
+		p_tss2(o[s],v86 ? (s == 1 ? FP_SEG(pmcode) : dgroup) : (s == 1 ? (S_C32_3|3) : (S_D3|3)));
+	}
+	p_movmem(DOFF(tss2) + 0x64,0x00680000ul);				/* T=0, I/O map base 104 (none) */
+}
+
+static void g_vme2(void) {
+	unsigned c[12],a[12],n = 0,hv,hvh,hv2h,tv,tvh,tr,trh,k;
+	unsigned long __far *ivt = (unsigned long __far*)MK_FP(0,0);
+	unsigned long __far *pt;
+	unsigned long ivt47;
+	unsigned char __far *jv;
+
+	begin("VME pg/task");
+	if (!(c_feat & 2ul)) { skip("CPU without VME (CPUID leaf 1 EDX bit 1)"); end(); return; }
+	if (!pg_seg) { skip("cannot allocate memory for the page tables"); end(); return; }
+
+	_fmemset(linp(pg_pd),0,4096);
+	*linp(pg_pd) = pg_pt | 7ul;
+	pt = linp(pg_pt);
+	for (k=0;k < 1024;k++) pt[k] = ((unsigned long)k << 12) | 7ul;
+	memset(tss2,0,sizeof(tss2));
+
+	pm_cr4clr = 1;
+	pm_begin();
+
+	/* V86 code: the redirected INT handlers, the V86 and ring 3 task code (NOP, HLT) */
+	P(0xE9); jv = pph32();
+	hv = pc(); PB(11, 0x8B,0xEC,0x8B,0x46,0x00,0x8B,0x5E,0x02,0x8B,0x4E,0x04); hvh = pc(); P(0xF4);	/* 12 */
+	vme2_hv2 = pc(); PB(3, 0xBA,0xEF,0xBE); hv2h = pc(); P(0xF4);					/* 4: mov dx,BEEFh */
+	tv = pc(); P(0x90); tvh = pc(); P(0xF4);							/* 2 */
+	tr = pc(); P(0x90); trh = pc(); P(0xF4);							/* 2 */
+	pfix32(jv,(unsigned long)(pc() - hv));
+
+	/* task switches (paging off) */
+	/* 0 */ case_begin(); c[n] = ncase-1; p_vme_task(1,EF_VIF|EF_VIP,1,v86ip(tv)); a[n++] = 0; P(0xEA); PD(0); PW(S_TSS2); case_rec();
+	/* 1 */ case_begin(); c[n] = ncase-1; p_vme_task(0,EF_VIF|EF_VIP,1,v86ip(tv)); a[n++] = 0; P(0xEA); PD(0); PW(S_TSS2); case_rec();
+	/* 2 */ case_begin(); c[n] = ncase-1; p_vme_task(1,EF_VIF,1,v86ip(tv)); a[n++] = 0; P(0xEA); PD(0); PW(S_TSS2); case_rec();
+	/* 3 */ case_begin(); c[n] = ncase-1; p_vme_task(2,EF_VIF|EF_VIP,0,tr); a[n++] = 0; P(0xEA); PD(0); PW(S_TSS2); case_rec();
+	/* 4: IRETD with NT back to a busy TSS2 (back link in TSS0) */
+	case_begin(); c[n] = ncase-1; p_vme_task(1,EF_VIF|EF_VIP,1,v86ip(tv));
+	PB(2, 0xC6,0x05); PD(DOFF(gdt) + S_TSS2 + 5u); P(0x8B);
+	p_movmem(DOFF(tss0),S_TSS2);
+	p_flags(0x00004002ul); a[n++] = 0; P(0xCF); case_rec();
+	/* 5: CALL (nested) */
+	case_begin(); c[n] = ncase-1; p_vme_task(1,EF_VIF|EF_VIP,1,v86ip(tv)); a[n++] = 0; P(0x9A); PD(0); PW(S_TSS2); case_rec();
+
+	/* paging on (identity map), then the redirected INT 47h */
+	/* 6 */ case_begin(); c[n] = ncase-1;
+	PB(2, 0xC6,0x05); PD(DOFF(gdt) + S_TSS0 + 5u); P(0x89);
+	PB(2, 0x66,0xB8); PW(S_TSS0); PB(3, 0x0F,0x00,0xD8);
+	p_movr(0,pg_pd); PB(3, 0x0F,0x22,0xD8);
+	PB(3, 0x0F,0x20,0xC0); P(0x0D); PD(0x80000000ul); PB(3, 0x0F,0x22,0xC0); PB(2, 0xEB,0x00);
+	p_cr4(1); p_to_v86f(EF_VIF|1ul); PB(2, 0xCD,V_VMERD); a[n++] = pc(); case_rec();
+	/* 7: linear page 0 mapped to page X, whose vector 47h points to the second handler */
+	case_begin(); c[n] = ncase-1; p_pte(0,pg_x | 7ul); p_cr4(1); p_to_v86f(EF_VIF|1ul); PB(2, 0xCD,V_VMERD); a[n++] = pc(); case_rec();
+	/* 8: page 0 supervisor only: the vector table read is a supervisor access, no #PF */
+	case_begin(); c[n] = ncase-1; p_pte(0,3ul); p_cr4(1); p_to_v86f(EF_VIF|1ul); PB(2, 0xCD,V_VMERD); a[n++] = pc(); case_rec();
+	/* 9: page 0 read-only (user): the vector read works */
+	case_begin(); c[n] = ncase-1; p_pte(0,5ul); p_cr4(1); p_to_v86f(EF_VIF|1ul); PB(2, 0xCD,V_VMERD); a[n++] = pc(); case_rec();
+	/* 10: page 0 not present: #PF with a supervisor read error code, nothing pushed */
+	case_begin(); c[n] = ncase-1; p_pte(0,6ul); p_cr4(1); p_to_v86f(EF_VIF|1ul); a[n++] = pc(); PB(2, 0xCD,V_VMERD); case_rec();
+	/* page 0 back to the identity map */
+	case_begin(); p_pte(0,7ul); case_end();
+
+	_fmemset(linp(pg_x),0,4096);
+	linp(pg_x)[V_VMERD] = ((unsigned long)FP_SEG(pmcode) << 16ul) | (unsigned long)v86ip(vme2_hv2);
+	ivt47 = ivt[V_VMERD];
+	ivt[V_VMERD] = ((unsigned long)FP_SEG(pmcode) << 16ul) | (unsigned long)v86ip(hv);
+	k = pm_go();
+	ivt[V_VMERD] = ivt47;
+	pm_cr4clr = 0;
+
+	if (k) {
+		struct pmres *r;
+		const unsigned long FM = EF_VIP|EF_VIF|0x3000ul|0x0200ul|0x0100ul;
+
+		pm_what = "JMP to V86 task, VIF and VIP";
+		if (ex_fault(c[0],13,0,v86ip(tv))) { vme_flags("EFLAGS",c[0],FM,EF_VIF|EF_VIP); ex_eq("CS",res[c[0]].w[2],FP_SEG(pmcode)); }
+		pm_what = "JMP to V86 task, VIF and VIP, VME off"; ex_fault(c[1],13,0,v86ip(tvh));
+		pm_what = "JMP to V86 task, VIF only"; if (ex_fault(c[2],13,0,v86ip(tvh))) vme_flags("EFLAGS",c[2],FM,EF_VIF);
+		pm_what = "JMP to ring 3 task, VIF and VIP, PVI";
+		if (ex_fault(c[3],13,0,tr)) { vme_flags("EFLAGS",c[3],FM,EF_VIF|EF_VIP); ex_eq("CS",res[c[3]].w[2],S_C32_3|3); }
+		pm_what = "IRETD (NT) to V86 task, VIF and VIP"; if (ex_fault(c[4],13,0,v86ip(tv))) vme_flags("EFLAGS",c[4],FM,EF_VIF|EF_VIP);
+		pm_what = "CALL to V86 task, VIF and VIP";
+		if (ex_fault(c[5],13,0,v86ip(tv))) { vme_flags("EFLAGS",c[5],FM|0x4000ul,EF_VIF|EF_VIP|0x4000ul); }
+		for (k=6;k <= 10;k++) {
+			static const char *w[5] = { "paging: int 47h redirected","paging: page 0 remapped, int 47h",
+				"paging: page 0 supervisor, int 47h","paging: page 0 read-only, int 47h",
+				"paging: page 0 not present, int 47h" };
+			pm_what = w[k-6];
+			r = &res[c[k]];
+			if (k == 10) {
+				if (ex_fault(c[k],14,0,v86ip(a[k]))) {
+					ex_eq("CR2",r->cr2,V_VMERD * 4ul);
+					ex_eq("SP",r->w[4],DOFF(stk3[240]));
+					vme_flags("EFLAGS",c[k],FM,EF_VIF);
+				}
+				continue;
+			}
+			if (ex_fault(c[k],13,0,v86ip(k == 7 ? hv2h : hvh))) {
+				if (k == 7) ex_eq("DX",r->edx & 0xFFFFul,0xBEEFul);
+				else { ex_eq("pushed IP",r->eax & 0xFFFFul,v86ip(a[k])); ex_eq("pushed FLAGS",r->ecx & 0xFFFFul,0x3203ul); }
+				ex_eq("SP",r->w[4],DOFF(stk3[240]) - 6ul);
+				vme_flags("EFLAGS",c[k],FM,0);
+			}
+		}
+	}
+	end();
+}
+
 /* ---- V86 mode I/O: the I/O bitmap decides, IOPL does not */
 static void g_v86io(void) {
 	unsigned c[4],a[4];
@@ -3357,6 +3495,7 @@ int main(int argc,char **argv) {
 			g_v86iopl();
 			g_v86io();
 			g_vme();
+			g_vme2();
 			g_unreal();
 			unhook_rm();
 			if (pg_seg) _dos_freemem(pg_seg);
