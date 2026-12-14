@@ -19,7 +19,9 @@
  *                segments, 386 and 286 gates, exceptions and error codes, ring
  *                3 with IOPL and the I/O permission bitmap, call gates with
  *                parameters, conforming code, 386 TSS task switching, paging
- *                (translation, #PF, CR2, error codes, accessed/dirty bits) and
+ *                (translation, #PF, CR2, error codes, accessed/dirty bits),
+ *                instructions restarted after a #PF on their write (ADC, BTS,
+ *                CALL, PUSH, XADD complete as if there had been no fault) and
  *                debug registers.
  *   V86 mode:    entry with IRETD, exit through interrupts, the stack frame,
  *                IOPL sensitive instructions, the I/O bitmap, and the
@@ -1936,6 +1938,7 @@ static unsigned			io_ok_port,io_bad_port;
 /* paging: page directory, one page table (identity 0-4MB), two test pages */
 static unsigned			pg_seg = 0;
 static unsigned long		pg_pd,pg_pt,pg_x,pg_y;
+static unsigned			pf_fix_off = 0;	/* nonzero: #PF goes to this handler, which makes the page present and writable */
 
 #define DOFF(x)		((unsigned long)FP_OFF(&(x)))
 #define ROFF(f)		((unsigned long)offsetof(struct pmres,f))
@@ -2269,6 +2272,7 @@ static void pm_tables(void) {
 	set_gate(&idt[V_INTG3],S_C32,h40_off,0xEE,0);
 	set_gate(&idt[V_INT286],S_C16,h43_off,0x86,0);
 	set_gate(&idt[V_EXIT3],S_C32,stub_off[V_EXIT3],0xEE,0);
+	if (pf_fix_off) set_gate(&idt[14],S_C32,pf_fix_off,0x8E,0);
 
 	/* TSS0: ring 0 stack, I/O bitmap for ports 0-3FFh, only io_ok_port allowed */
 	memset(tss0,0,sizeof(tss0));
@@ -2936,6 +2940,129 @@ static void g_paging(void) {
 	end();
 }
 
+/* ---- instructions restarted after a #PF: the handler makes the page writable, counts the
+ * fault in hcnt and returns to the faulting instruction, which must then complete as if
+ * the fault had not happened. The instructions run at ring 3 on a user read-only page X,
+ * so a write faults after the instruction has read its operands (no CR0.WP needed). */
+static void g_pfrestart(void) {
+	unsigned c[8],n = 0,a[8];
+	unsigned long sp3 = DOFF(stk3[200]),i;
+	unsigned long __far *pt;
+	unsigned char __far *jo,*jg;
+	unsigned giveup;
+
+	begin("PF restart");
+	if (!pg_seg) { skip("cannot allocate memory for the page tables"); end(); return; }
+
+	_fmemset(linp(pg_pd),0,4096);
+	*linp(pg_pd) = pg_pt | 7ul;
+	pt = linp(pg_pt);
+	for (i=0;i < 1024;i++) pt[i] = (i << 12) | 7ul;
+	for (i=0;i < 1024;i++) linp(pg_x)[i] = 0x11111111ul;
+	linp(pg_x)[0x100/4] = 0x30ul;
+	linp(pg_x)[0x104/4] = 0x30ul;
+	linp(pg_x)[0x108/4] = 0ul;
+	linp(pg_x)[0x10C/4] = 0ul;
+
+	pm_begin();
+	P(0xE9); jo = pph32();
+
+	/* #PF handler: count, give up after 8 faults (to the recording stub), else PTE |= 7 for CR2, flush, IRETD */
+	pf_fix_off = pc();
+	PB(4, 0x50,0x53,0x1E,0x06);
+	p_sreg(SR_DS,S_D); p_sreg(SR_ES,S_FLAT);
+	PB(2, 0x8B,0x1D); PD(DOFF(pm_cur_res));
+	PB(2, 0xFF,0x83); PD(ROFF(hcnt));
+	PB(2, 0x83,0xBB); PD(ROFF(hcnt)); P(8);
+	PB(2, 0x0F,0x83); jg = pph32();					/* jae giveup */
+	PB(6, 0x0F,0x20,0xD0,0xC1,0xE8,0x0C);				/* mov eax,cr2; shr eax,12 */
+	PB(4, 0x26,0x81,0x0C,0x85); PD(pg_pt); PD(7);			/* or dword es:[pg_pt+eax*4],7 */
+	PB(6, 0x0F,0x20,0xD8,0x0F,0x22,0xD8);				/* reload CR3 */
+	PB(4, 0x07,0x1F,0x5B,0x58);
+	PB(3, 0x83,0xC4,0x04);						/* drop the error code */
+	P(0xCF);
+	giveup = pc();
+	pfix32(jg,(unsigned long)giveup - (unsigned long)(FP_OFF(jg) - FP_OFF(pmcode) + 4u));
+	PB(4, 0x07,0x1F,0x5B,0x58);
+	P(0xE9); prel32(stub_off[14]);
+	pfix32(jo,(unsigned long)pc() - (unsigned long)(FP_OFF(jo) - FP_OFF(pmcode) + 4u));
+
+	case_begin(); c[n] = ncase-1;					/* enable paging */
+	p_movr(0,pg_pd); PB(3, 0x0F,0x22,0xD8);
+	PB(3, 0x0F,0x20,0xC0); P(0x0D); PD(0x80000000ul); PB(3, 0x0F,0x22,0xC0); PB(2, 0xEB,0x00);
+	a[n++] = 0; case_end();
+
+	/* ADC to memory, CF set by STC: 30h + 20h + 1 */
+	case_begin(); c[n] = ncase-1;
+	p_pte(pg_x,pg_x | 5ul); p_to_ring3(sp3,0); p_sreg(SR_ES,S_FLAT3|3);
+	p_movr(0,0x20ul); P(0xF9);
+	PB(3, 0x26,0x11,0x05); PD(pg_x + 0x100ul);			/* adc es:[X+100h],eax */
+	a[n++] = pc(); case_end_int(V_EXIT0);
+
+	/* ADC to memory, CF set by CMP 1,2 (pending flags) */
+	case_begin(); c[n] = ncase-1;
+	p_pte(pg_x,pg_x | 5ul); p_to_ring3(sp3,0); p_sreg(SR_ES,S_FLAT3|3);
+	p_movr(0,1ul); PB(3, 0x83,0xF8,0x02); p_movr(0,0x20ul);		/* cmp eax,2 */
+	PB(3, 0x26,0x11,0x05); PD(pg_x + 0x104ul);
+	a[n++] = pc(); case_end_int(V_EXIT0);
+
+	/* BTS to memory keeps ZF of the CMP before it (pending flags over saved ZF=0) */
+	case_begin(); c[n] = ncase-1;
+	p_pte(pg_x,pg_x | 5ul); p_to_ring3(sp3,0); p_sreg(SR_ES,S_FLAT3|3);
+	p_movr(0,1ul); PB(2, 0x09,0xC0); PB(2, 0x9C,0x9D);		/* or eax,eax (ZF=0); pushfd; popfd */
+	PB(2, 0x39,0xC0); p_movr(1,3ul);				/* cmp eax,eax (ZF=1) */
+	PB(4, 0x26,0x0F,0xAB,0x0D); PD(pg_x + 0x108ul);			/* bts es:[X+108h],ecx */
+	a[n++] = pc(); case_end_int(V_EXIT0);
+
+	/* CALL near whose return address push faults: the call happens once, after the fault */
+	case_begin(); c[n] = ncase-1;
+	p_pte(pg_x,pg_x | 5ul); p_to_ring3(sp3,0); p_sreg(SR_ES,S_FLAT3|3);
+	p_sreg(SR_SS,S_FLAT3|3); p_movr(4,pg_x + 0x800ul); p_movr(6,0);
+	PB(5, 0xE8,0,0,0,0); a[n] = pc();				/* call next */
+	P(0x58); p_movr(6,0x5A5A5A5Aul);				/* next: pop eax; mov esi,5A5A5A5Ah */
+	n++; case_end_int(V_EXIT0);
+
+	/* PUSH whose write faults */
+	case_begin(); c[n] = ncase-1;
+	p_pte(pg_x,pg_x | 5ul); p_to_ring3(sp3,0); p_sreg(SR_ES,S_FLAT3|3);
+	p_sreg(SR_SS,S_FLAT3|3); p_movr(4,pg_x + 0x900ul);
+	P(0x68); PD(0x12345678ul); P(0x5B);				/* push 12345678h; pop ebx */
+	a[n++] = pc(); case_end_int(V_EXIT0);
+
+	/* XADD to memory: the register gets the old value only once */
+	case_begin(); c[n] = ncase-1;
+	p_pte(pg_x,pg_x | 5ul); p_to_ring3(sp3,0); p_sreg(SR_ES,S_FLAT3|3);
+	p_movr(2,5ul);
+	PB(4, 0x26,0x0F,0xC1,0x15); PD(pg_x + 0x10Cul);			/* xadd es:[X+10Ch],edx */
+	a[n++] = pc(); case_end_int(V_EXIT0);
+
+	if (pm_go()) {
+		struct pmres *r;
+		unsigned long __far *x = linp(pg_x);
+
+		pm_what = "enable paging"; ex_ok(c[0]);
+		pm_what = "adc [mem] after stc, write faults"; r = &res[c[1]];
+		if (ex_exit3(c[1])) { ex_eq("#PF count",r->hcnt,1); ex_eq("result",x[0x100/4],0x51ul); ex_eq("CF",r->w[3] & 1ul,0); }
+		pm_what = "adc [mem] after cmp, write faults"; r = &res[c[2]];
+		if (ex_exit3(c[2])) { ex_eq("#PF count",r->hcnt,1); ex_eq("result",x[0x104/4],0x51ul); ex_eq("CF",r->w[3] & 1ul,0); }
+		pm_what = "bts [mem] keeps ZF, write faults"; r = &res[c[3]];
+		if (ex_exit3(c[3])) { ex_eq("#PF count",r->hcnt,1); ex_eq("result",x[0x108/4],8ul); ex_eq("ZF",(r->w[3] >> 6) & 1ul,1); ex_eq("CF",r->w[3] & 1ul,0); }
+		pm_what = "call near, push faults"; r = &res[c[4]];
+		if (ex_exit3(c[4])) {
+			ex_eq("#PF count",r->hcnt,1); ex_eq("return address",r->eax,a[4]);
+			ex_eq("ESI",r->esi,0x5A5A5A5Aul); ex_eq("ESP",r->w[4],pg_x + 0x800ul);
+		}
+		pm_what = "push, write faults"; r = &res[c[5]];
+		if (ex_exit3(c[5])) { ex_eq("#PF count",r->hcnt,1); ex_eq("EBX",r->ebx,0x12345678ul); ex_eq("ESP",r->w[4],pg_x + 0x900ul); }
+		pm_what = "xadd [mem], write faults"; r = &res[c[6]];
+		if (c_486) {
+			if (ex_exit3(c[6])) { ex_eq("#PF count",r->hcnt,1); ex_eq("memory",x[0x10C/4],5ul); ex_eq("EDX",r->edx,0ul); }
+		}
+	}
+	pf_fix_off = 0;
+	end();
+}
+
 /* ---- debug registers in protected mode */
 static void g_pmdebug(void) {
 	unsigned c[4],n = 0,a[4];
@@ -3490,6 +3617,7 @@ int main(int argc,char **argv) {
 			g_ring3();
 			g_task();
 			g_paging();
+			g_pfrestart();
 			g_pmdebug();
 			g_v86();
 			g_v86iopl();
