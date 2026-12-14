@@ -14,12 +14,13 @@ CFLAGS_THIS = -fr=nul -fo=$(SUBDIR)$(HPS).obj -i.. -i"../../.."
 286P_EXE =    $(SUBDIR)$(HPS)286p.$(EXEEXT)
 386_EXE =     $(SUBDIR)$(HPS)386.$(EXEEXT)
 MMX_EXE =     $(SUBDIR)$(HPS)mmx.$(EXEEXT)
+SSE_EXE =     $(SUBDIR)$(HPS)sse.$(EXEEXT)
 
 all: lib exe
 
 lib: .symbolic
 
-exe: $(8086_EXE) $(286_EXE) $(286P_EXE) $(386_EXE) $(MMX_EXE) .symbolic
+exe: $(8086_EXE) $(286_EXE) $(286P_EXE) $(386_EXE) $(MMX_EXE) $(SSE_EXE) .symbolic
 
 $(8086_EXE): $(SUBDIR)$(HPS)8086.obj
 	%write tmp.cmd
@@ -50,6 +51,12 @@ $(MMX_EXE): $(SUBDIR)$(HPS)mmx.obj
 	%write tmp.cmd
 	%append tmp.cmd option quiet option map=$(MMX_EXE).map system $(WLINK_SYSTEM) file $(SUBDIR)$(HPS)mmx.obj
 	%append tmp.cmd name $(MMX_EXE)
+	@wlink @tmp.cmd
+
+$(SSE_EXE): $(SUBDIR)$(HPS)sse.obj
+	%write tmp.cmd
+	%append tmp.cmd option quiet option map=$(SSE_EXE).map system $(WLINK_SYSTEM) file $(SUBDIR)$(HPS)sse.obj
+	%append tmp.cmd name $(SSE_EXE)
 	@wlink @tmp.cmd
 
 clean: .SYMBOLIC
