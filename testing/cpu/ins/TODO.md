@@ -6,9 +6,16 @@ not test yet.
 
 ## Real hardware
 
-- Run on a real 386 (and a 486 for comparison) and check the INFO lines and
-  the "Limit 4GB" group: the observed behavior is that a 386 checks every limit
-  except FFFFFFFFh, for both 16-bit and 32-bit segments.
+- Run on a real 386 and check the INFO lines and the "Limit 4GB" group: the
+  observed behavior is that a 386 checks every limit except FFFFFFFFh, for
+  both 16-bit and 32-bit segments.
+- Run on a 486DX2 (CPUID 0435, 2026-12-17): all groups passed, including VME,
+  except the ones the expectation changes cover. "Limit 4GB" faults as on the Pentium (now
+  expected for CPUID family 4), and the segment slots of 32-bit interrupt
+  frames have the old stack contents in the upper word (now compared as 16
+  bits). 8086.EXE/286.EXE: 8-bit SHL/SHR by 16 or 24 set the flags as a shift
+  by 8 on the 486 too (now expected from family 4). Still to check: a 486
+  without CPUID.
 - Run under EMM386 (V86 mode) to check that the protected mode and V86 groups
   are skipped cleanly.
 
