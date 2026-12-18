@@ -2666,8 +2666,10 @@ static void g_limits(void) {
 }
 
 /* ---- a limit of FFFFFFFFh is not checked: an access that wraps past 4GB does not fault
- *      (seen on real 386 hardware), while any smaller limit is enforced. A Pentium (CPUID
- *      family 5, checked on a Pentium MMX) does check it: a dword at FFFFFFFEh raises #GP(0) */
+ *      (seen on real 386 hardware), while any smaller limit is enforced. A 486 with CPUID
+ *      (family 4, checked on a 486DX2) and a Pentium (family 5, checked on a Pentium MMX) do
+ *      check it: a dword at FFFFFFFEh raises #GP(0). A 486 without CPUID is not checked and
+ *      is expected to behave as the 386 */
 static void g_limit4g(void) {
 	unsigned c[8],n = 0,a[8];
 	unsigned long w0;
@@ -2687,10 +2689,10 @@ static void g_limit4g(void) {
 
 	if (pm_go()) {
 		w0 = (unsigned long)tbuf[0] | ((unsigned long)tbuf[1] << 8) | ((unsigned long)tbuf[2] << 16) | ((unsigned long)tbuf[3] << 24);
-		if (c_family == 5 || c_family == 6) {
-			pm_what = "limit FFFFFFFFh, B=1: dword at FFFFFFFEh (#GP on Pentium and P6)";	ex_fault(c[0],13,0,a[0]);
-			pm_what = "limit FFFFFFFFh, B=0: dword at FFFFFFFEh (#GP on Pentium and P6)";	ex_fault(c[1],13,0,a[1]);
-			pm_what = "limit FFFFFFFFh, 16-bit code with 67h: dword at FFFFFFFEh (#GP on Pentium and P6)"; ex_fault(c[2],13,0,a[2]);
+		if (c_family >= 4 && c_family <= 6) {
+			pm_what = "limit FFFFFFFFh, B=1: dword at FFFFFFFEh (#GP on 486 with CPUID, Pentium and P6)";	ex_fault(c[0],13,0,a[0]);
+			pm_what = "limit FFFFFFFFh, B=0: dword at FFFFFFFEh (#GP on 486 with CPUID, Pentium and P6)";	ex_fault(c[1],13,0,a[1]);
+			pm_what = "limit FFFFFFFFh, 16-bit code with 67h: dword at FFFFFFFEh (#GP on 486 with CPUID, Pentium and P6)"; ex_fault(c[2],13,0,a[2]);
 		}
 		else {
 			pm_what = "limit FFFFFFFFh, B=1: dword at FFFFFFFEh (no #GP, wraps)";
@@ -3124,16 +3126,19 @@ static void g_v86(void) {
 		struct pmres *r;
 
 		pm_what = "V86 entry/exit"; r = &res[c[0]];
+		/* the segment slots of a 32-bit frame are compared as 16 bits: a 486 (486DX2, CPUID
+		 * 0435) writes them with 16-bit stores and leaves the old stack contents in the upper
+		 * word, which the SDM allows */
 		if (ex_v86exit(c[0],v86ip(a[0]))) {
-			ex_eq("frame CS",r->w[1],FP_SEG(pmcode));
+			ex_eq("frame CS",r->w[1] & 0xFFFFul,FP_SEG(pmcode));
 			ex_eq("frame EFLAGS.VM",(r->w[2] >> 17) & 1,1);
 			ex_eq("frame EFLAGS.IOPL",(r->w[2] >> 12) & 3,3);
 			ex_eq("frame ESP",r->w[3],DOFF(stk3[240]));
-			ex_eq("frame SS",r->w[4],dgroup);
-			ex_eq("frame ES",r->w[5],dgroup);
-			ex_eq("frame DS",r->w[6],dgroup);
-			ex_eq("frame FS",r->w[7],0x1234);
-			ex_eq("frame GS",r->w[8],0x5678);
+			ex_eq("frame SS",r->w[4] & 0xFFFFul,dgroup);
+			ex_eq("frame ES",r->w[5] & 0xFFFFul,dgroup);
+			ex_eq("frame DS",r->w[6] & 0xFFFFul,dgroup);
+			ex_eq("frame FS",r->w[7] & 0xFFFFul,0x1234);
+			ex_eq("frame GS",r->w[8] & 0xFFFFul,0x5678);
 			ex_eq("AX read in V86",r->eax & 0xFFFF,0x6789);
 			ex_eq("EBX (32-bit operand in V86)",r->ebx,0xCAFEF00Dul);
 			ex_eq("CS in V86",r->ecx & 0xFFFF,FP_SEG(pmcode));
@@ -3438,11 +3443,11 @@ static void g_vme2(void) {
 		const unsigned long FM = EF_VIP|EF_VIF|0x3000ul|0x0200ul|0x0100ul;
 
 		pm_what = "JMP to V86 task, VIF and VIP";
-		if (ex_fault(c[0],13,0,v86ip(tv))) { vme_flags("EFLAGS",c[0],FM,EF_VIF|EF_VIP); ex_eq("CS",res[c[0]].w[2],FP_SEG(pmcode)); }
+		if (ex_fault(c[0],13,0,v86ip(tv))) { vme_flags("EFLAGS",c[0],FM,EF_VIF|EF_VIP); ex_eq("CS",res[c[0]].w[2] & 0xFFFFul,FP_SEG(pmcode)); }
 		pm_what = "JMP to V86 task, VIF and VIP, VME off"; ex_fault(c[1],13,0,v86ip(tvh));
 		pm_what = "JMP to V86 task, VIF only"; if (ex_fault(c[2],13,0,v86ip(tvh))) vme_flags("EFLAGS",c[2],FM,EF_VIF);
 		pm_what = "JMP to ring 3 task, VIF and VIP, PVI";
-		if (ex_fault(c[3],13,0,tr)) { vme_flags("EFLAGS",c[3],FM,EF_VIF|EF_VIP); ex_eq("CS",res[c[3]].w[2],S_C32_3|3); }
+		if (ex_fault(c[3],13,0,tr)) { vme_flags("EFLAGS",c[3],FM,EF_VIF|EF_VIP); ex_eq("CS",res[c[3]].w[2] & 0xFFFFul,S_C32_3|3); }	/* 16 bits, see "V86 entry/exit" */
 		pm_what = "IRETD (NT) to V86 task, VIF and VIP"; if (ex_fault(c[4],13,0,v86ip(tv))) vme_flags("EFLAGS",c[4],FM,EF_VIF|EF_VIP);
 		pm_what = "CALL to V86 task, VIF and VIP";
 		if (ex_fault(c[5],13,0,v86ip(tv))) { vme_flags("EFLAGS",c[5],FM|0x4000ul,EF_VIF|EF_VIP|0x4000ul); }

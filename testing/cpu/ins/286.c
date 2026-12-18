@@ -562,10 +562,11 @@ static unsigned shift_ref(int op,int w,unsigned v,unsigned cnt,unsigned fin,unsi
 	unsigned c = cnt,cf = fin & CF,orig,n,i,f;
 
 	if (c_shmask) c &= 31;
-	/* Pentium (CPUID family 5, checked on a Pentium MMX): an 8-bit SHL/SHR by 16 or 24
-	 * sets the flags as a shift by 8 (CF = last bit shifted out at count 8). Family 6 and
-	 * later are not checked on hardware; DOSBox-X treats them as the Pentium */
-	if (c_family >= 5 && !w && (op == SH_SHL || op == SH_SAL || op == SH_SHR) && (c == 16 || c == 24)) c = 8;
+	/* 486 with CPUID and Pentium (CPUID family 4 and 5, checked on a 486DX2 and a Pentium
+	 * MMX): an 8-bit SHL/SHR by 16 or 24 sets the flags as a shift by 8 (CF = last bit
+	 * shifted out at count 8). Family 6 and later are not checked on hardware; DOSBox-X treats
+	 * them as the Pentium. A 486 without CPUID is not checked (treated as the 386) */
+	if (c_family >= 4 && !w && (op == SH_SHL || op == SH_SAL || op == SH_SHR) && (c == 16 || c == 24)) c = 8;
 	v &= mask;
 	orig = v;
 	*fm = ARITH;
