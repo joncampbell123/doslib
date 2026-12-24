@@ -120,7 +120,11 @@ void emm_phys_pages_sort() {
 }
 
 #if TARGET_MSDOS == 16 && !defined(TARGET_OS2)
+/* NTS: Inline assembly language must store to local variables, not global variables. In the huge memory model DS is not
+ *      the segment of the global variables. */
 void emm_update_page_count() {
+	uint16_t unallocated = 0,total = 0;
+
 	emm_unallocated_pages = 0;
 	emm_total_pages = 0;
 
@@ -131,12 +135,17 @@ void emm_update_page_count() {
 		push	es
 		int	0x67
 		pop	es
-		mov	emm_unallocated_pages,bx
-		mov	emm_total_pages,dx
+		mov	unallocated,bx
+		mov	total,dx
 	}
+
+	emm_unallocated_pages = unallocated;
+	emm_total_pages = total;
 }
 
 int probe_emm() {
+	uint16_t page_frame = 0;
+	uint8_t status = 0,version = 0;
 	void far *emmptr;
 
 	emm_present = 0;
@@ -158,7 +167,7 @@ int probe_emm() {
 		push	es
 		int	0x67
 		pop	es
-		mov	emm_status,ah
+		mov	status,ah
 
 		mov	ah,0x41
 		push	es
@@ -166,15 +175,19 @@ int probe_emm() {
 		pop	es
 		or	ah,ah
 		jnz	pfn_end
-		mov	emm_page_frame_segment,bx
+		mov	page_frame,bx
 
 		mov	ah,0x46
 		push	es
 		int	0x67
 		pop	es
-		mov	emm_version,al
+		mov	version,al
 pfn_end:
 	}
+
+	emm_status = status;
+	emm_page_frame_segment = page_frame;
+	emm_version = version;
 
 	if (emm_phys_map != NULL) {
 		free(emm_phys_map);

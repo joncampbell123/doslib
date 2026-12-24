@@ -75,6 +75,7 @@ int smartdrv_flush() {
 #if TARGET_MSDOS == 32
 #else
 		char far *bptr = (char far*)buffer;
+		const int fd = smartdrv_fd; /* asm: local variables only, DS is not DGROUP in the huge memory model */
 #endif
 		int rd=0;
 
@@ -93,7 +94,7 @@ int smartdrv_flush() {
 			push	dx
 			push	ds
 			mov	ax,0x4403		; IOCTL SMARTAAR CACHE CONTROL
-			mov	bx,smartdrv_fd
+			mov	bx,fd
 			mov	cx,0x1			; 0x01 bytes
 			lds	dx,word ptr [bptr]
 			int	0x21
@@ -199,6 +200,7 @@ int smartdrv_detect() {
 				/* FIXME: We do not yet have a 32-bit protected mode version.
 				 *        DOS extenders do not appear to translate AX=0x4402 properly */
 #else
+				const int fd = smartdrv_fd;
 				__asm {
 					push	ax
 					push	bx
@@ -206,7 +208,7 @@ int smartdrv_detect() {
 					push	dx
 					push	ds
 					mov	ax,0x4402		; IOCTL SMARTAAR GET CACHE STATUS
-					mov	bx,smartdrv_fd
+					mov	bx,fd
 					mov	cx,0x28			; 0x28 bytes
 					lds	dx,word ptr [bptr]
 					int	0x21

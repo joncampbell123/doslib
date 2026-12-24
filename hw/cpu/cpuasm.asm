@@ -48,8 +48,8 @@
 ; bit 1 = FPU
 
 ; caller is expected to zero cpu_flags prior to calling.
-; NTS: Even in Large memory model we do not have to worry about whether DS is set to allow us
-;      access to DGROUP, because Watcom emits assembly setting DS = DGROUP for us when calling this function.
+; NTS: In the Large memory model Watcom sets DS = DGROUP for us when calling this function, but not in the Huge memory
+;      model, where it uses SS to access DGROUP. Load DS here if data pointers are far.
 global cpu_basic_probe_
 cpu_basic_probe_:
 %if TARGET_MSDOS == 16
@@ -59,6 +59,11 @@ cpu_basic_probe_:
 	push		si
 	push		di
 	push		bp
+ %ifdef MMODE_DATA_VAR_DEF_FAR
+	push		ds
+	mov		ax,DGROUP
+	mov		ds,ax
+ %endif
 %else
 	push		ebx
 	push		ecx
@@ -73,6 +78,9 @@ cpu_basic_probe_:
 %endif
 	call		cpu_basic_probe_f_
 %if TARGET_MSDOS == 16
+ %ifdef MMODE_DATA_VAR_DEF_FAR
+	pop		ds
+ %endif
 	pop		bp
 	pop		di
 	pop		si
@@ -114,11 +122,13 @@ no_fpu:
  %ifdef TARGET_WINDOWS
 	; 286 detection is not reliable from protected mode when running as a 16-bit Windows application,
 	; the method depends on real-mode behavior. Try to use GetWinFlags()
+	push		ds			; C code may change DS
   %ifdef MMODE_CODE_CALL_DEF_FAR
 	call far	cpu_basic_probe_via_winflags_
   %else
 	call		cpu_basic_probe_via_winflags_
   %endif
+	pop		ds
 	; if return value is negative, continue to normal detect.
 	; if return value is less than 4 (something less than a 486) return that immediately.
 	; if a 486 or higher, jump straight to 486 CPUID detect.

@@ -54,7 +54,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <assert.h>
 #include <stdio.h>
 #include <conio.h>
 #include <dos.h>
@@ -342,9 +341,15 @@ int himem_sys_get_handle_info(unsigned int handle,struct himem_block_info *b) {
 	return retv;
 }
 #else /* 16-bit real mode */
+/* NTS: The inline assembly language here must use local variables only, which are addressed with SS:BP. Do not refer to
+ *      global variables or pointers to data. In the huge memory model DS is not the segment of the global variables, the
+ *      compiler addresses them with SS. This code used to call [himem_sys_entry], and jumped to random addresses. */
 int probe_himem_sys() {
 	struct SREGS sregs;
 	union REGS regs;
+	uint16_t version = 0;
+	uint8_t flags = 0;
+	uint32_t entry;
 
 	himem_sys_present = 0;
 	/* NTS: If this is an 8086, then there is no extended memory, and therefore no reason to call HIMEM.SYS */
@@ -364,12 +369,13 @@ int probe_himem_sys() {
 		((unsigned long)sregs.es << 16UL) |
 		((unsigned long)regs.w.bx);
 
+	entry = himem_sys_entry;
 	__asm {
 		xor	ah,ah		; function 0x00
-		call	[himem_sys_entry]
-		mov	himem_sys_version,ax
+		call	dword ptr entry
+		mov	version,ax
 		and	dl,1		; DX=1 if HMA present, else 0 if not. Your HIMEM.SYS is noncompliant if any other values were put here
-		mov	himem_sys_flags,dl ; this maps to HIMEM_F_HMA
+		mov	flags,dl	; this maps to HIMEM_F_HMA
 	}
 
     if (cpu_basic_level >= 3) {
@@ -377,13 +383,16 @@ int probe_himem_sys() {
         __asm {
             mov	ah,0x88		; function 0x88: query any free memory
                 mov	bl,0x80
-                call	[himem_sys_entry]
+                call	dword ptr entry
                 cmp	bl,0x80		; BL=0x80 if error (unsupported)
                 jz	label1
-                or	himem_sys_flags,2 ; <- HIMEM_F_4GB
+                or	flags,2 ; <- HIMEM_F_4GB
                 label1:
         }
     }
+
+	himem_sys_version = version;
+	himem_sys_flags = flags;
 
 	/* Unfortunately, there are HIMEM.SYS implementations that will respond to the extended commands, but fail
            to read or make use of the upper 16 bits of the registers. These broken implementations are easy to check
@@ -414,6 +423,7 @@ int probe_himem_sys() {
 }
 
 int himem_sys_global_a20(int enable) {
+	const uint32_t entry = himem_sys_entry;
 	int retv=0;
 
 	if (!himem_sys_present) return 0;
@@ -421,7 +431,7 @@ int himem_sys_global_a20(int enable) {
 
 	__asm {
 		mov	ah,byte ptr enable
-		call	[himem_sys_entry]
+		call	dword ptr entry
 		mov	retv,ax
 	}
 
@@ -429,6 +439,7 @@ int himem_sys_global_a20(int enable) {
 }
 
 int himem_sys_local_a20(int enable) {
+	const uint32_t entry = himem_sys_entry;
 	int retv=0;
 
 	if (!himem_sys_present) return 0;
@@ -436,7 +447,7 @@ int himem_sys_local_a20(int enable) {
 
 	__asm {
 		mov	ah,byte ptr enable
-		call	[himem_sys_entry]
+		call	dword ptr entry
 		mov	retv,ax
 	}
 
@@ -444,13 +455,14 @@ int himem_sys_local_a20(int enable) {
 }
 
 int himem_sys_query_a20() {
+	const uint32_t entry = himem_sys_entry;
 	int retv=0;
 
 	if (!himem_sys_present) return 0;
 
 	__asm {
 		mov	ah,7
-		call	[himem_sys_entry]
+		call	dword ptr entry
 		mov	retv,ax
 	}
 
@@ -458,40 +470,44 @@ int himem_sys_query_a20() {
 }
 
 void himem_sys_update_free_memory_status() {
+	const uint32_t entry = himem_sys_entry;
+	uint32_t largest = 0,total = 0;
+
 	if (!himem_sys_present) return;
 
 	if (himem_sys_flags & HIMEM_F_4GB) {
 		__asm {
 			mov	ah,0x88
-			call	[himem_sys_entry]
+			call	dword ptr entry
 
-			mov	word ptr himem_sys_largest_free,ax
+			mov	word ptr largest,ax
 			db	0x66,0xC1,0xE8,0x10 ; shr eax,16
-			mov	word ptr himem_sys_largest_free+2,ax
+			mov	word ptr largest+2,ax
 
-			mov	word ptr himem_sys_total_free,dx
+			mov	word ptr total,dx
 			db	0x66,0xC1,0xEA,0x10 ; shr edx,16
-			mov	word ptr himem_sys_total_free+2,dx
+			mov	word ptr total+2,dx
 		}
 	}
 	else {
 		__asm {
 			mov	ah,8
-			call	[himem_sys_entry]
+			call	dword ptr entry
 
-			mov	word ptr himem_sys_largest_free,ax
-			mov	word ptr himem_sys_largest_free+2,0
-
-			mov	word ptr himem_sys_total_free,dx
-			mov	word ptr himem_sys_total_free+2,0
+			mov	word ptr largest,ax
+			mov	word ptr total,dx
 		}
 	}
+
+	himem_sys_largest_free = largest;
+	himem_sys_total_free = total;
 }
 
 /* WARNING: do not remove the __cdecl declaration, the hack below relies on it.
  *          Watcom's native register protocol will copy the long value to a 16-bit
  *          word on stack and then we won't get the full value. */
 int __cdecl himem_sys_alloc(unsigned long size/* in KB---not bytes*/) {
+	const uint32_t entry = himem_sys_entry;
 	int handle = -1;
 
 	if (himem_sys_present) {
@@ -500,7 +516,7 @@ int __cdecl himem_sys_alloc(unsigned long size/* in KB---not bytes*/) {
 				mov	ah,0x89
 				db	0x66
 				mov	dx,word ptr size ; the 0x66 makes it 'mov edx,size'
-				call	[himem_sys_entry]
+				call	dword ptr entry
 				test	al,1
 				jnz	alloc_ok
 				xor	dx,dx
@@ -514,7 +530,7 @@ alloc_ok:			mov	handle,dx
 			__asm {
 				mov	ah,9
 				mov	dx,word ptr size
-				call	[himem_sys_entry]
+				call	dword ptr entry
 				test	al,1
 				jnz	alloc_ok
 				xor	dx,dx
@@ -528,13 +544,14 @@ alloc_ok:			mov	handle,dx
 }
 
 int himem_sys_free(int handle) {
+	const uint32_t entry = himem_sys_entry;
 	int retv = 0;
 
 	if (himem_sys_present) {
 		__asm {
 			mov	ah,10
 			mov	dx,handle
-			call	[himem_sys_entry]
+			call	dword ptr entry
 			mov	retv,ax
 		}
 	}
@@ -543,6 +560,7 @@ int himem_sys_free(int handle) {
 }
 
 int himem_sys_move(unsigned int dst_handle,uint32_t dst_offset,unsigned int src_handle,uint32_t src_offset,uint32_t length) {
+	const uint32_t entry = himem_sys_entry;
 	unsigned char tmp[16]; /* struct */
 	int retv = 0;
 
@@ -561,18 +579,12 @@ int himem_sys_move(unsigned int dst_handle,uint32_t dst_offset,unsigned int src_
 		*((uint32_t*)(tmp+0xC)) = dst_offset;
 		{
 			const void far *x = (void far*)tmp;
-			const uint16_t ofsv = FP_OFF(x);
-			const uint16_t segv = FP_SEG(x);
-			const uint16_t dsseg = 0;
 			__asm {
-				mov ax,ds
-				mov dsseg,ax
-			}
-			assert(segv == dsseg);
-			__asm {
+				push	ds
 				mov	ah,11
-				mov	si,ofsv
-				call	[himem_sys_entry]
+				lds	si,x		; DS:SI = move structure
+				call	dword ptr entry
+				pop	ds
 				mov	retv,ax
 			}
 		}
@@ -582,13 +594,14 @@ int himem_sys_move(unsigned int dst_handle,uint32_t dst_offset,unsigned int src_
 }
 
 uint32_t himem_sys_lock(unsigned int handle) {
+	const uint32_t entry = himem_sys_entry;
 	uint32_t o = 0UL;
 
 	if (himem_sys_present) {
 		__asm {
 			mov	ah,12
 			mov	dx,handle
-			call	[himem_sys_entry]
+			call	dword ptr entry
 			test	al,1
 			jnz	lockend
 			xor	bx,bx
@@ -602,13 +615,14 @@ lockend:		mov	word ptr o,bx
 }
 
 int himem_sys_unlock(unsigned int handle) {
+	const uint32_t entry = himem_sys_entry;
 	int retv = 0;
 
 	if (himem_sys_present) {
 		__asm {
 			mov	ah,13
 			mov	dx,handle
-			call	[himem_sys_entry]
+			call	dword ptr entry
 			mov	retv,ax
 		}
 	}
@@ -617,6 +631,7 @@ int himem_sys_unlock(unsigned int handle) {
 }
 
 int __cdecl himem_sys_realloc(unsigned int handle,unsigned long size/* in KB---not bytes*/) {
+	const uint32_t entry = himem_sys_entry;
 	int retv = 0;
 
 	if (himem_sys_present) {
@@ -626,7 +641,7 @@ int __cdecl himem_sys_realloc(unsigned int handle,unsigned long size/* in KB---n
 				db	0x66
 				mov	bx,word ptr size ; the 0x66 makes it 'mov ebx,size'
 				mov	dx,handle
-				call	[himem_sys_entry]
+				call	dword ptr entry
 				mov	retv,ax
 			}
 		}
@@ -637,7 +652,7 @@ int __cdecl himem_sys_realloc(unsigned int handle,unsigned long size/* in KB---n
 				mov	ah,15
 				mov	bx,word ptr size
 				mov	dx,handle
-				call	[himem_sys_entry]
+				call	dword ptr entry
 				mov	retv,ax
 			}
 		}
@@ -647,6 +662,9 @@ int __cdecl himem_sys_realloc(unsigned int handle,unsigned long size/* in KB---n
 }
 
 int himem_sys_get_handle_info(unsigned int handle,struct himem_block_info *b) {
+	const uint32_t entry = himem_sys_entry;
+	uint32_t length = 0;
+	uint16_t bx_ret = 0;
 	int retv = 0;
 
 	if (himem_sys_present) {
@@ -654,12 +672,10 @@ int himem_sys_get_handle_info(unsigned int handle,struct himem_block_info *b) {
 			__asm {
 				mov	ah,0x8E
 				mov	dx,handle
-				call	[himem_sys_entry]
-				mov	si,word ptr b
+				call	dword ptr entry
 				db	0x66
-				mov	word ptr [si],dx	; becomes dword ptr [esi]
-				mov	byte ptr [si+4],bh	; lock count
-				mov	byte ptr [si+5],bl	; free handles
+				mov	word ptr length,dx	; the 0x66 makes it 'mov length,edx'
+				mov	bx_ret,bx
 				mov	retv,ax
 			}
 		}
@@ -667,15 +683,17 @@ int himem_sys_get_handle_info(unsigned int handle,struct himem_block_info *b) {
 			__asm {
 				mov	ah,14
 				mov	dx,handle
-				call	[himem_sys_entry]
-				mov	si,word ptr b
-				mov	word ptr [si],dx
-				mov	word ptr [si+2],0
-				mov	byte ptr [si+4],bh	; lock count
-				mov	byte ptr [si+5],bl	; free handles
+				call	dword ptr entry
+				mov	word ptr length,dx
+				mov	word ptr length+2,0
+				mov	bx_ret,bx
 				mov	retv,ax
 			}
 		}
+
+		b->block_length_kb = length;
+		b->lock_count = bx_ret >> 8;	/* lock count */
+		b->free_handles = bx_ret & 0xFF;	/* free handles */
 	}
 
 	return retv;

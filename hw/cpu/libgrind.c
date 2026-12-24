@@ -148,7 +148,11 @@ int grind_execute_buf() {
 	if (grind_buf == NULL) return 0;
 
 # ifdef GRIND_FAR
-	__asm callf	[grind_buf]
+	{
+		/* local variable: DS is not DGROUP in the huge memory model */
+		void far *x = (void far*)grind_buf;
+		__asm callf	[x]
+	}
 # else
 	__asm call	[grind_buf]
 # endif

@@ -50,12 +50,21 @@ try_pci_bios2_:
 @2:		cmp		edx,0x20494350		; EDX = 'PCI '?
 		jz		@3
 		jmp		fail
-@3:		mov		dword [_pci_bios_protmode_entry_point],edi
+@3:
+%ifdef MMODE_DATA_VAR_DEF_FAR
+		push		ds			; NTS: Watcom does not set DS = DGROUP for us in the Huge memory model
+		mov		dx,DGROUP
+		mov		ds,dx
+%endif
+		mov		dword [_pci_bios_protmode_entry_point],edi
 		mov		byte [_pci_bios_hw_characteristics],al
 		mov		byte [_pci_bios_interface_level],bl
 		mov		byte [_pci_bios_interface_level+1],bh
 		xor		ch,ch
 		mov		word [_pci_bios_last_bus],cx
+%ifdef MMODE_DATA_VAR_DEF_FAR
+		pop		ds
+%endif
 
 		popan
 		mov		result_reg,1
