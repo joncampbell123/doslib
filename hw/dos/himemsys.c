@@ -315,7 +315,7 @@ int himem_sys_realloc(unsigned int handle,unsigned long size/* in KB---not bytes
 
 int himem_sys_get_handle_info(unsigned int handle,struct himem_block_info *b) {
 	struct dpmi_realmode_call rc={0};
-	int retv = 0;
+	int retv = 0,old;
 
 	if (himem_sys_present) {
 		if (himem_sys_flags & HIMEM_F_4GB) {
@@ -324,17 +324,24 @@ int himem_sys_get_handle_info(unsigned int handle,struct himem_block_info *b) {
 			himem_sys_realmode_entry_call(&rc);
 			b->block_length_kb = rc.edx;
 			b->lock_count = (rc.ebx >> 8) & 0xFF;
-			b->free_handles = rc.ebx & 0xFF;
+			b->free_handles = ((rc.ecx & 0xFFFF) > 0xFF) ? 0xFF : (rc.ecx & 0xFF);
 			retv = rc.eax & 0xFFFF;
 		}
-		if (retv == 0) {
+		/* function 0x8E does not always return the number of free handles, see the 16-bit version */
+		if (retv == 0 || (rc.ecx & 0xFFFF) == 0) {
 			rc.eax = 0x0E << 8;
 			rc.edx = handle & 0xFFFF;
 			himem_sys_realmode_entry_call(&rc);
-			b->block_length_kb = rc.edx & 0xFFFF;
-			b->lock_count = (rc.ebx >> 8) & 0xFF;
-			b->free_handles = rc.ebx & 0xFF;
-			retv = rc.eax & 0xFFFF;
+			old = rc.eax & 0xFFFF;
+			if (retv == 0) {
+				b->block_length_kb = rc.edx & 0xFFFF;
+				b->lock_count = (rc.ebx >> 8) & 0xFF;
+				b->free_handles = rc.ebx & 0xFF;
+				retv = old;
+			}
+			else if (old != 0) {
+				b->free_handles = rc.ebx & 0xFF;
+			}
 		}
 	}
 
@@ -663,37 +670,48 @@ int __cdecl himem_sys_realloc(unsigned int handle,unsigned long size/* in KB---n
 
 int himem_sys_get_handle_info(unsigned int handle,struct himem_block_info *b) {
 	const uint32_t entry = himem_sys_entry;
+	uint16_t bx_ret = 0,cx_ret = 0,dx_ret = 0;
 	uint32_t length = 0;
-	uint16_t bx_ret = 0;
-	int retv = 0;
+	int retv = 0,old = 0;
 
 	if (himem_sys_present) {
 		if (himem_sys_flags & HIMEM_F_4GB) {
 			__asm {
 				mov	ah,0x8E
 				mov	dx,handle
+				xor	cx,cx
 				call	dword ptr entry
 				db	0x66
 				mov	word ptr length,dx	; the 0x66 makes it 'mov length,edx'
-				mov	bx_ret,bx
+				mov	bx_ret,bx		; BH=lock count
+				mov	cx_ret,cx		; free handles
 				mov	retv,ax
 			}
+			b->block_length_kb = length;
+			b->lock_count = bx_ret >> 8;
+			b->free_handles = (cx_ret > 0xFF) ? 0xFF : cx_ret;
 		}
-		if (retv == 0) {
+		/* NTS: Function 0x8E of HIMEM.SYS from MS-DOS 6.22 does not return the number of free handles, CX is not changed.
+		 *      Function 0x0E does. */
+		if (retv == 0 || cx_ret == 0) {
 			__asm {
 				mov	ah,14
 				mov	dx,handle
 				call	dword ptr entry
-				mov	word ptr length,dx
-				mov	word ptr length+2,0
-				mov	bx_ret,bx
-				mov	retv,ax
+				mov	dx_ret,dx
+				mov	bx_ret,bx		; BH=lock count BL=free handles
+				mov	old,ax
+			}
+			if (retv == 0) {
+				b->block_length_kb = dx_ret;
+				b->lock_count = bx_ret >> 8;
+				b->free_handles = bx_ret & 0xFF;
+				retv = old;
+			}
+			else if (old != 0) {
+				b->free_handles = bx_ret & 0xFF;
 			}
 		}
-
-		b->block_length_kb = length;
-		b->lock_count = bx_ret >> 8;	/* lock count */
-		b->free_handles = bx_ret & 0xFF;	/* free handles */
 	}
 
 	return retv;
