@@ -32,6 +32,8 @@ struct himem_block_info {
 
 int probe_himem_sys();
 int himem_sys_query_a20();
+/* WARNING: Do not switch off A20 with these functions in 32-bit programs. The program and its stack are usually above 1MB,
+ *          and DOS32A crashes when it returns to protected mode without A20. See test_a20() in tsthimem.c. */
 int himem_sys_local_a20(int enable);
 int himem_sys_global_a20(int enable);
 void himem_sys_update_free_memory_status();
