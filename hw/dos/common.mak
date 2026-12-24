@@ -30,11 +30,11 @@ CLSGEXM1_DLM = $(SUBDIR)$(HPS)clsgexm1.dlm
 CLSGEXT1_EXE = $(SUBDIR)$(HPS)clsgext1.$(EXEEXT)
 LABELFCB_EXE = $(SUBDIR)$(HPS)labelfcb.$(EXEEXT)
 LABEL4E_EXE  = $(SUBDIR)$(HPS)label4e.$(EXEEXT)
+!  endif
 NDIS_EXE     = $(SUBDIR)$(HPS)ndis.$(EXEEXT)
 ODI_EXE      = $(SUBDIR)$(HPS)odi.$(EXEEXT)
 IPXCHAT_EXE  = $(SUBDIR)$(HPS)ipxchat.$(EXEEXT)
 ETHCHAT_EXE  = $(SUBDIR)$(HPS)ethchat.$(EXEEXT)
-!  endif
 ! endif
 !endif
 
@@ -651,9 +651,11 @@ $(LABEL4E_EXE): $(HW_DOS_LIB) $(HW_DOS_LIB_DEPENDENCIES) $(SUBDIR)$(HPS)label4e.
 $(NDIS_EXE): $(HW_DOS_LIB) $(HW_DOS_LIB_DEPENDENCIES) $(SUBDIR)$(HPS)ndis.obj
 	%write tmp.cmd option quiet system $(WLINK_CON_SYSTEM) $(WLINK_FLAGS) file $(SUBDIR)$(HPS)ndis.obj $(HW_DOS_LIB_WLINK_LIBRARIES)
 	%write tmp.cmd option map=$(NDIS_EXE).map
-! ifndef TINYMODE
+! ifeq TARGET_MSDOS 16
+!  ifndef TINYMODE
 	# network drivers may run on our stack, the default is only 2KB
 	%write tmp.cmd option stack=4096
+!  endif
 ! endif
 	%write tmp.cmd name $(NDIS_EXE)
 	@wlink @tmp.cmd
@@ -663,9 +665,11 @@ $(NDIS_EXE): $(HW_DOS_LIB) $(HW_DOS_LIB_DEPENDENCIES) $(SUBDIR)$(HPS)ndis.obj
 $(ODI_EXE): $(HW_DOS_LIB) $(HW_DOS_LIB_DEPENDENCIES) $(SUBDIR)$(HPS)odi.obj
 	%write tmp.cmd option quiet system $(WLINK_CON_SYSTEM) $(WLINK_FLAGS) file $(SUBDIR)$(HPS)odi.obj $(HW_DOS_LIB_WLINK_LIBRARIES)
 	%write tmp.cmd option map=$(ODI_EXE).map
-! ifndef TINYMODE
+! ifeq TARGET_MSDOS 16
+!  ifndef TINYMODE
 	# network drivers may run on our stack, the default is only 2KB
 	%write tmp.cmd option stack=4096
+!  endif
 ! endif
 	%write tmp.cmd name $(ODI_EXE)
 	@wlink @tmp.cmd
@@ -675,9 +679,11 @@ $(ODI_EXE): $(HW_DOS_LIB) $(HW_DOS_LIB_DEPENDENCIES) $(SUBDIR)$(HPS)odi.obj
 $(IPXCHAT_EXE): $(HW_DOS_LIB) $(HW_DOS_LIB_DEPENDENCIES) $(SUBDIR)$(HPS)ipxchat.obj
 	%write tmp.cmd option quiet system $(WLINK_CON_SYSTEM) $(WLINK_FLAGS) file $(SUBDIR)$(HPS)ipxchat.obj $(HW_DOS_LIB_WLINK_LIBRARIES)
 	%write tmp.cmd option map=$(IPXCHAT_EXE).map
-! ifndef TINYMODE
+! ifeq TARGET_MSDOS 16
+!  ifndef TINYMODE
 	# network drivers may run on our stack, the default is only 2KB
 	%write tmp.cmd option stack=4096
+!  endif
 ! endif
 	%write tmp.cmd name $(IPXCHAT_EXE)
 	@wlink @tmp.cmd
@@ -687,9 +693,11 @@ $(IPXCHAT_EXE): $(HW_DOS_LIB) $(HW_DOS_LIB_DEPENDENCIES) $(SUBDIR)$(HPS)ipxchat.
 $(ETHCHAT_EXE): $(HW_DOS_LIB) $(HW_DOS_LIB_DEPENDENCIES) $(SUBDIR)$(HPS)ethchat.obj
 	%write tmp.cmd option quiet system $(WLINK_CON_SYSTEM) $(WLINK_FLAGS) file $(SUBDIR)$(HPS)ethchat.obj $(HW_DOS_LIB_WLINK_LIBRARIES)
 	%write tmp.cmd option map=$(ETHCHAT_EXE).map
-! ifndef TINYMODE
+! ifeq TARGET_MSDOS 16
+!  ifndef TINYMODE
 	# network drivers may run on our stack, the default is only 2KB
 	%write tmp.cmd option stack=4096
+!  endif
 ! endif
 	%write tmp.cmd name $(ETHCHAT_EXE)
 	@wlink @tmp.cmd

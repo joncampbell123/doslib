@@ -66,6 +66,10 @@ if [ "$1" == "disk" ]; then
     mcopy -i test.dsk dos86s/odi.exe ::odi.exe
     mcopy -i test.dsk dos86s/ipxchat.exe ::ipxchat.exe
     mcopy -i test.dsk dos86s/ethchat.exe ::ethchat.exe
+    mcopy -i test.dsk dos386f/ndis.exe ::ndis386.exe
+    mcopy -i test.dsk dos386f/odi.exe ::odi386.exe
+    mcopy -i test.dsk dos386f/ipxchat.exe ::ipxch386.exe
+    mcopy -i test.dsk dos386f/ethchat.exe ::ethch386.exe
 fi
 
 if [[ "$1" == "build" || "$1" == "" ]]; then

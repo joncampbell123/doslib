@@ -41,10 +41,7 @@
 #include <dos.h>
 
 #include <hw/dos/dos.h>
-
-#if defined(TARGET_WINDOWS) || defined(TARGET_OS2) || TARGET_MSDOS != 16
-# error this is a 16-bit real mode MS-DOS program
-#endif
+#include <hw/dos/rmcall.h>
 
 /* Protocol Manager requests */
 #define PM_GETPROTOCOLMANAGERINFO       1
@@ -52,12 +49,13 @@
 #define PM_GETPROTOCOLINIPATH           5
 #define PM_BINDSTATUS                   9
 
+/* NTS: the pointers in these structures are real mode pointers, see RM_PTR() */
 #pragma pack(push,1)
 struct ndis_request {
     uint16_t                opcode;
     uint16_t                status;
-    void far*               pointer1;
-    void far*               pointer2;
+    uint32_t                pointer1;
+    uint32_t                pointer2;
     uint16_t                word1;
 };
 
@@ -77,11 +75,11 @@ struct ndis_cct {
     uint8_t                 lower_type;             /* +0x1F */
     uint16_t                module_id;              /* +0x20 set by the Protocol Manager */
     uint16_t                module_ds;              /* +0x22 */
-    void far*               system_request;         /* +0x24 */
-    void far*               characteristics;        /* +0x28 */
-    void far*               status;                 /* +0x2C */
-    void far*               upper_dispatch;         /* +0x30 */
-    void far*               lower_dispatch;         /* +0x34 */
+    uint32_t                system_request;         /* +0x24 */
+    uint32_t                characteristics;        /* +0x28 */
+    uint32_t                status;                 /* +0x2C */
+    uint32_t                upper_dispatch;         /* +0x30 */
+    uint32_t                lower_dispatch;         /* +0x34 */
     uint32_t                reserved2[2];           /* +0x38 */
 };                                                      /* =0x40 */
 
@@ -93,7 +91,7 @@ struct ndis_mac_char {
     uint8_t                 permanent_address[16];  /* +0x14 */
     uint8_t                 current_address[16];    /* +0x24 */
     uint32_t                functional_address;     /* +0x34 */
-    uint16_t far*           multicast_list;         /* +0x38 */
+    uint32_t                multicast_list;         /* +0x38 */
     uint32_t                link_speed;             /* +0x3C bits/sec */
     uint32_t                service_flags;          /* +0x40 */
     uint16_t                max_frame_size;         /* +0x44 */
@@ -103,7 +101,7 @@ struct ndis_mac_char {
     uint16_t                rx_buffer_block;        /* +0x50 */
     uint8_t                 vendor_code[3];         /* +0x52 */
     uint8_t                 vendor_adapter;         /* +0x55 */
-    char far*               vendor_description;     /* +0x56 */
+    uint32_t                vendor_description;     /* +0x56 */
     uint16_t                irq;                    /* +0x5A NDIS 2.0.1 */
     uint16_t                tx_queue_depth;         /* +0x5C NDIS 2.0.1 */
     uint16_t                max_data_blocks;        /* +0x5E NDIS 2.0.1 */
@@ -115,7 +113,7 @@ struct ndis_mac_status {
     uint32_t                diag_time;              /* +0x02 */
     uint32_t                mac_status;             /* +0x06 */
     uint16_t                packet_filter;          /* +0x0A */
-    void far*               media_statistics;       /* +0x0C */
+    uint32_t                media_statistics;       /* +0x0C */
     uint32_t                clear_time;             /* +0x10 */
     uint32_t                counter[20];            /* +0x14 */
 };                                                      /* =0x64 */
@@ -128,23 +126,23 @@ struct ndis_protocol_char {
 };                                                      /* =0x14 */
 
 struct ndis_bindnode {
-    struct ndis_cct far*            cct;
-    struct ndis_bindnode far*       down;
-    struct ndis_bindnode far*       right;
+    uint32_t                        cct;
+    uint32_t                        down;
+    uint32_t                        right;
 };
 
 /* parsed PROTOCOL.INI */
 struct ndis_config_keyword {
-    struct ndis_config_keyword far* next;
-    struct ndis_config_keyword far* prev;
+    uint32_t                        next;
+    uint32_t                        prev;
     char                            name[16];
     uint16_t                        count;
     /* followed by count times { uint16_t type, uint16_t length, data } */
 };
 
 struct ndis_config_module {
-    struct ndis_config_module far*  next;
-    struct ndis_config_module far*  prev;
+    uint32_t                        next;
+    uint32_t                        prev;
     char                            name[16];
     struct ndis_config_keyword      keyword;
 };
@@ -155,12 +153,12 @@ struct netbios_ncb {
     uint8_t                 retcode;                /* +0x01 */
     uint8_t                 lsn;                    /* +0x02 */
     uint8_t                 num;                    /* +0x03 */
-    void far*               buffer;                 /* +0x04 */
+    uint32_t                buffer;                 /* +0x04 */
     uint16_t                length;                 /* +0x08 */
     char                    callname[16];           /* +0x0A */
     char                    name[16];               /* +0x1A */
     uint8_t                 rto,sto;                /* +0x2A */
-    void far*               post;                   /* +0x2C */
+    uint32_t                post;                   /* +0x2C */
     uint8_t                 lana_num;               /* +0x30 */
     uint8_t                 cmd_cplt;               /* +0x31 */
     uint8_t                 reserved[14];           /* +0x32 */
@@ -169,23 +167,38 @@ struct netbios_ncb {
 
 #define MAX_MODULES             48
 
-static struct ndis_cct far*     modules[MAX_MODULES];
+static struct ndis_cct RMFAR*   modules[MAX_MODULES];
 static unsigned int             module_count = 0;
 static unsigned int             mac_count = 0;
 static unsigned int             protocol_count = 0;
 static unsigned int             vector_count = 0;
 
-static struct ndis_request      req;
 static int                      protman_fd = -1;
 static char                     protocol_ini_path[130];
 static char                     line[256];
 
-static uint32_t far_linear(const void far *p) {
-    return ((uint32_t)FP_SEG(p) << 4UL) + (uint32_t)FP_OFF(p);
+/* everything that real mode code gets a pointer to */
+struct ndis_low {
+    struct ndis_request         req;
+    char                        ini_path[130];
+    struct netbios_ncb          ncb;
+    uint8_t                     ast[60 + (18 * 24)];    /* adapter status */
+};
+
+#if TARGET_MSDOS == 32
+static struct ndis_low*         low = NULL; /* below 1MB */
+#else
+static struct ndis_low          low_data;
+# define low                    (&low_data)
+#endif
+
+/* tables are compared by linear address, there is more than one real mode pointer for the same address */
+static uint32_t far_linear(const void RMFAR *p) {
+    return RM_LINEAR(RM_FROM_PTR(p));
 }
 
 /* print a string from driver memory, up to max chars or the first NUL */
-static void print_str(const char far *s,unsigned int max) {
+static void print_str(const char RMFAR *s,unsigned int max) {
     unsigned char c;
 
     if (s == NULL) {
@@ -198,7 +211,7 @@ static void print_str(const char far *s,unsigned int max) {
 }
 
 /* print only the first line. some adapter descriptions have a copyright message after it. */
-static void print_line(const char far *s,unsigned int max) {
+static void print_line(const char RMFAR *s,unsigned int max) {
     unsigned int i = 0;
 
     if (s != NULL) {
@@ -208,7 +221,7 @@ static void print_line(const char far *s,unsigned int max) {
     print_str(s,i);
 }
 
-static void print_address(const uint8_t far *a,unsigned int len) {
+static void print_address(const uint8_t RMFAR *a,unsigned int len) {
     unsigned int i;
 
     if (len > 16) len = 16;
@@ -262,28 +275,30 @@ static const char *level_str(uint8_t l) {
 
 /* issue a Protocol Manager request, return the NDIS status */
 static uint16_t protman_request(uint16_t opcode) {
+    const uint32_t p_req = RM_FROM_PTR(&low->req);
     union REGPACK r;
 
-    req.opcode = opcode;
-    req.status = 0xFFFFU;
+    low->req.opcode = opcode;
+    low->req.status = 0xFFFFU;
 
     memset(&r,0,sizeof(r));
     r.w.ax = 0x4402;
     r.w.bx = protman_fd;
-    r.w.cx = sizeof(req);
-    r.w.dx = FP_OFF((void far*)(&req));
-    r.w.ds = FP_SEG((void far*)(&req));
-    intr(0x21,&r);
+    r.w.cx = sizeof(low->req);
+    r.w.dx = RM_OFF(p_req);
+    r.w.ds = RM_SEG(p_req);
+    rm_intr(0x21,&r);
 
     /* a driver that fails the IOCTL without setting the status */
-    if ((r.w.flags & 1/*CF*/) && (req.status == 0 || req.status == 0xFFFFU)) req.status = 0xFF;
-    return req.status;
+    if ((r.w.flags & 1/*CF*/) && (low->req.status == 0 || low->req.status == 0xFFFFU)) low->req.status = 0xFF;
+    return low->req.status;
 }
 
 static int protman_open(void) {
     union REGPACK r;
     int fd;
 
+    /* the DOS extender opens files with DOS, the handle is valid in real mode */
     if (_dos_open("PROTMAN$",O_RDWR | SH_DENYNO | O_NOINHERIT,&fd) != 0)
         return 0;
 
@@ -291,7 +306,7 @@ static int protman_open(void) {
     memset(&r,0,sizeof(r));
     r.w.ax = 0x4400;
     r.w.bx = fd;
-    intr(0x21,&r);
+    rm_intr(0x21,&r);
     if ((r.w.flags & 1/*CF*/) || !(r.w.dx & 0x80)) {
         _dos_close(fd);
         return 0;
@@ -303,6 +318,13 @@ static int protman_open(void) {
 
 /*------------------------------------------------------------------------------------------------*/
 
+/* device headers are at offset 0 of the segment, almost always. In 32-bit code the segment has to be guessed. */
+#if TARGET_MSDOS == 32
+# define DEVICE_SEG(en)         RM_SEG(RM_FROM_PTR((en).raw))
+#else
+# define DEVICE_SEG(en)         FP_SEG((en).raw)
+#endif
+
 /* name of the DOS character device in the given segment. NDIS device drivers usually have their
  * device header, code and data in one segment. returns "" if not found. */
 static const char *device_from_segment(uint16_t seg) {
@@ -310,7 +332,7 @@ static const char *device_from_segment(uint16_t seg) {
 
     if (dos_device_first(&en)) {
         do {
-            if (FP_SEG(en.raw) == seg && (en.attr & 0x8000) && en.count > 1) {
+            if (DEVICE_SEG(en) == seg && (en.attr & 0x8000) && en.count > 1) {
                 unsigned int i = 8;
 
                 while (i > 0 && en.name[i-1] == ' ') i--;
@@ -336,7 +358,7 @@ static const char *program_from_linear(uint32_t addr) {
 
                 /* the name is in the MCB of the program itself, not in what it has allocated */
                 if (en.psp != (en.cur_segment + 1U)) {
-                    _fmemcpy(en.name,MK_FP(en.psp-1U,8),8);
+                    rm_memcpy(en.name,RM_PTR(char,RM_MK(en.psp-1U,8)),8);
                     en.name[8] = 0;
                 }
                 mcb_filter_name(&en);
@@ -350,7 +372,7 @@ static const char *program_from_linear(uint32_t addr) {
 
 /*------------------------------------------------------------------------------------------------*/
 
-static int valid_module_name(const char far *s) {
+static int valid_module_name(const char RMFAR *s) {
     unsigned int i;
 
     for (i=0;i < 16 && s[i] != 0;i++) {
@@ -360,45 +382,45 @@ static int valid_module_name(const char far *s) {
     return i != 0;
 }
 
-static int valid_cct(const struct ndis_cct far *c) {
+static int valid_cct(const struct ndis_cct RMFAR *c) {
     if (c->size != sizeof(struct ndis_cct)) return 0;
     if (c->ndis_major > 9) return 0; /* NTS: do not require reserved == 0, Microsoft's NE2000 driver has 1 there */
     if (c->function_flags & ~7UL) return 0;
     if (c->upper_level == 0 || (c->upper_level > 5 && c->upper_level != 0xFF)) return 0;
     if (c->lower_level > 5 && c->lower_level != 0xFF) return 0;
     if (c->module_id == 0 || c->module_id > 255) return 0;
-    if (c->module_ds == 0 || c->system_request == NULL) return 0;
+    if (c->module_ds == 0 || c->system_request == 0) return 0;
     return valid_module_name(c->name);
 }
 
-static int is_mac(const struct ndis_cct far *c) {
+static int is_mac(const struct ndis_cct RMFAR *c) {
     return c->upper_level == 1/*MAC*/;
 }
 
 /* the Protocol Manager puts itself between a MAC and the protocols if more than one protocol binds to it.
  * it does that with a module of its own that repeats the characteristics of the MAC. */
-static int is_vector(const struct ndis_cct far *c) {
-    return is_mac(c) && !_fmemcmp(c->name,"VECTOR",7);
+static int is_vector(const struct ndis_cct RMFAR *c) {
+    return is_mac(c) && !rm_memcmp(c->name,"VECTOR",7);
 }
 
 /* dispatch tables begin with a pointer back to the common characteristics table */
-static int is_original(const struct ndis_cct far *c) {
-    void far* far *d = (void far* far*)(is_mac(c) ? c->upper_dispatch : c->lower_dispatch);
+static int is_original(const struct ndis_cct RMFAR *c) {
+    const uint32_t d = is_mac(c) ? c->upper_dispatch : c->lower_dispatch;
 
-    return d != NULL && far_linear(*d) == far_linear(c);
+    return d != 0 && RM_LINEAR(*RM_PTR(const uint32_t,d)) == far_linear(c);
 }
 
-static void add_module(struct ndis_cct far *c) {
+static void add_module(struct ndis_cct RMFAR *c) {
     unsigned int i,j;
 
     for (i=0;i < module_count;i++) {
-        struct ndis_cct far *m = modules[i];
+        struct ndis_cct RMFAR *m = modules[i];
 
         if (far_linear(m) == far_linear(c)) return;
 
         /* some protocol drivers keep a copy of the table of the module they are bound to */
         if (m->module_id == c->module_id && m->module_ds == c->module_ds &&
-            m->system_request == c->system_request && !_fmemcmp(m->name,c->name,16)) {
+            m->system_request == c->system_request && !rm_memcmp(m->name,c->name,16)) {
             if (is_original(c) && !is_original(m)) modules[i] = c;
             return;
         }
@@ -415,9 +437,9 @@ static void add_module(struct ndis_cct far *c) {
 
 /* search [seg,seg_end) for characteristics tables */
 static void scan_memory(uint16_t seg,uint16_t seg_end) {
-    struct ndis_cct far *c;
-    unsigned char far *p;
-    unsigned char far *base;
+    struct ndis_cct RMFAR *c;
+    unsigned char RMFAR *p;
+    unsigned char RMFAR *base;
     unsigned int ofs,len;
     uint16_t paras;
 
@@ -427,13 +449,13 @@ static void scan_memory(uint16_t seg,uint16_t seg_end) {
         paras = seg_end - seg;
         if (paras > 0x800) paras = 0x800;
         len = (unsigned int)paras << 4U;
-        base = (unsigned char far*)MK_FP(seg,0);
+        base = RM_PTR(unsigned char,RM_MK(seg,0));
 
         for (ofs=0;ofs < len;ofs++) {
-            p = (unsigned char far*)_fmemchr(base+ofs,sizeof(struct ndis_cct),len-ofs);
+            p = (unsigned char RMFAR*)rm_memchr(base+ofs,sizeof(struct ndis_cct),len-ofs);
             if (p == NULL) break;
             ofs = (unsigned int)(p - base);
-            c = (struct ndis_cct far*)p;
+            c = (struct ndis_cct RMFAR*)p;
             if (valid_cct(c)) add_module(c);
         }
 
@@ -441,15 +463,35 @@ static void scan_memory(uint16_t seg,uint16_t seg_end) {
     }
 }
 
+/* real mode segment of the PSP */
+static uint16_t my_psp(void) {
+#if TARGET_MSDOS == 32
+    static uint16_t seg = 0;            /* _psp is a selector */
+
+    if (seg == 0) {
+        union REGPACK r;
+
+        memset(&r,0,sizeof(r));
+        r.w.ax = 0x5100;
+        rm_intr(0x21,&r);
+        seg = r.w.bx;
+    }
+    return seg;
+#else
+    return _psp;
+#endif
+}
+
 /* scan, but not the memory of this program */
 static void scan_block(uint16_t seg,uint16_t seg_end) {
-    uint16_t my_end = *((uint16_t far*)MK_FP(_psp,2));
+    const uint16_t my_seg = my_psp();
+    const uint16_t my_end = *RM_PTR(uint16_t,RM_MK(my_seg,2));
 
-    if (seg < _psp && seg_end > _psp) {
-        scan_memory(seg,_psp);
+    if (seg < my_seg && seg_end > my_seg) {
+        scan_memory(seg,my_seg);
         seg = my_end;
     }
-    else if (seg >= _psp && seg < my_end) {
+    else if (seg >= my_seg && seg < my_end) {
         seg = my_end;
     }
 
@@ -464,11 +506,11 @@ static void scan_all_memory(void) {
 
 #if defined(TARGET_PC98)
     /* INT 12h is a hardware interrupt on PC-98, the BIOS data area has the size in units of 128KB, minus 1 */
-    conv_end = ((*((uint8_t far*)MK_FP(0x0000,0x0501)) & 7U) + 1U) * 0x2000U;
+    conv_end = ((*RM_PTR(uint8_t,RM_MK(0x0000,0x0501)) & 7U) + 1U) * 0x2000U;
     if (conv_end > 0xA000U) conv_end = 0xA000U;
 #else
     memset(&r,0,sizeof(r));
-    intr(0x12,&r);
+    rm_intr(0x12,&r);
     conv_end = (r.w.ax >= 64 && r.w.ax <= 640) ? (r.w.ax << 6U) : 0xA000U;
 #endif
     scan_block(0x50,conv_end);
@@ -478,14 +520,14 @@ static void scan_all_memory(void) {
     if (dos_version >= 0x500) {
         memset(&r,0,sizeof(r));
         r.w.ax = 0x5802;
-        intr(0x21,&r);
+        rm_intr(0x21,&r);
         if (!(r.w.flags & 1/*CF*/) && r.h.al <= 1) {
             old_link = r.h.al;
 
             memset(&r,0,sizeof(r));
             r.w.ax = 0x5803;
             r.w.bx = 1;
-            intr(0x21,&r);
+            rm_intr(0x21,&r);
             if (r.w.flags & 1/*CF*/) old_link = 0xFF; /* no DOS=UMB */
         }
     }
@@ -503,7 +545,7 @@ static void scan_all_memory(void) {
         memset(&r,0,sizeof(r));
         r.w.ax = 0x5803;
         r.w.bx = old_link;
-        intr(0x21,&r);
+        rm_intr(0x21,&r);
     }
 }
 
@@ -511,23 +553,25 @@ static void scan_all_memory(void) {
 
 static unsigned int bindnode_total = 0;
 
-static void walk_bind_tree(struct ndis_bindnode far *n,unsigned int depth) {
+static void walk_bind_tree(struct ndis_bindnode RMFAR *n,unsigned int depth) {
     /* the limits guard against a damaged or circular list */
     while (n != NULL && depth < 12 && bindnode_total < 128) {
         unsigned int nd = depth;
 
+        struct ndis_cct RMFAR *cct = RM_PTR(struct ndis_cct,n->cct);
+
         bindnode_total++;
-        if (n->cct != NULL) {
+        if (n->cct != 0) {
             printf("  %*s",(int)(depth * 4U),"");
             if (depth != 0) printf("-> ");
-            print_str(n->cct->name,16);
+            print_str(cct->name,16);
             printf("\n");
-            add_module(n->cct);
+            add_module(cct);
             nd++;
         }
 
-        if (n->down != NULL) walk_bind_tree(n->down,nd);
-        n = n->right;
+        if (n->down != 0) walk_bind_tree(RM_PTR(struct ndis_bindnode,n->down),nd);
+        n = RM_PTR(struct ndis_bindnode,n->right);
     }
 }
 
@@ -536,20 +580,20 @@ static void print_protman(void) {
 
     printf("Protocol Manager (PROTMAN$):\n");
 
-    memset(&req,0,sizeof(req));
+    memset(&low->req,0,sizeof(low->req));
     st = protman_request(PM_GETPROTOCOLMANAGERLINKAGE);
     if (st == 0)
-        printf("  Entry point:         %Fp, data segment %04X\n",req.pointer1,req.word1);
+        printf("  Entry point:         " RM_FMT ", data segment %04X\n",RM_ARG(low->req.pointer1),low->req.word1);
     else
         printf("  Entry point:         not available, status %02X (%s)\n",st,ndis_status_str(st));
 
     /* only a Protocol Manager in dynamic mode supports this */
-    memset(&req,0,sizeof(req));
-    req.pointer1 = (void far*)protocol_ini_path;
-    req.word1 = sizeof(protocol_ini_path) - 1;
+    memset(&low->req,0,sizeof(low->req));
+    low->req.pointer1 = RM_FROM_PTR(low->ini_path);
+    low->req.word1 = sizeof(low->ini_path) - 1;
     st = protman_request(PM_GETPROTOCOLINIPATH);
-    protocol_ini_path[sizeof(protocol_ini_path)-1] = 0;
-    if (st != 0) protocol_ini_path[0] = 0;
+    low->ini_path[sizeof(low->ini_path)-1] = 0;
+    strcpy(protocol_ini_path,st == 0 ? low->ini_path : "");
     printf("  Binding mode:        %s\n",st == 0 ? "dynamic" : "static");
 }
 
@@ -557,7 +601,7 @@ static int any_mac_bound(void) {
     unsigned int i;
 
     for (i=0;i < module_count;i++) {
-        const struct ndis_mac_status far *ms = (const struct ndis_mac_status far*)modules[i]->status;
+        const struct ndis_mac_status RMFAR *ms = RM_PTR(const struct ndis_mac_status,modules[i]->status);
 
         if (is_mac(modules[i]) && ms != NULL && (ms->mac_status & 0x08UL)) return 1;
     }
@@ -578,10 +622,10 @@ static void print_bindings(void) {
     }
 
     /* NTS: Microsoft's PROTMAN 2.1 returns the tree, but does not set the status on success */
-    memset(&req,0,sizeof(req));
+    memset(&low->req,0,sizeof(low->req));
     st = protman_request(PM_BINDSTATUS);
-    if ((st == 0 || st == 0xFFFFU) && req.pointer1 != NULL)
-        walk_bind_tree((struct ndis_bindnode far*)req.pointer1,0);
+    if ((st == 0 || st == 0xFFFFU) && low->req.pointer1 != 0)
+        walk_bind_tree(RM_PTR(struct ndis_bindnode,low->req.pointer1),0);
     else if (st == 0 || st == 0xFFFFU)
         printf("  Nothing is bound\n");
     else
@@ -668,23 +712,23 @@ static const char *mac_state_str(uint32_t s) {
     return names[(unsigned int)(s & 7UL)];
 }
 
-static void print_mac(const struct ndis_cct far *cct) {
+static void print_mac(const struct ndis_cct RMFAR *cct) {
     static struct ndis_mac_char mc;
     static struct ndis_mac_status ms;
     unsigned int i,len;
 
-    if (cct->characteristics != NULL) {
+    if (cct->characteristics != 0) {
         /* older drivers have a shorter table */
-        len = *((uint16_t far*)cct->characteristics);
+        len = *RM_PTR(const uint16_t,cct->characteristics);
         if (len > sizeof(mc)) len = sizeof(mc);
         memset(&mc,0,sizeof(mc));
         _disable();
-        _fmemcpy(&mc,cct->characteristics,len);
+        rm_memcpy(&mc,RM_PTR(const void,cct->characteristics),len);
         _enable();
 
         if (len >= 0x5A) {
             printf("    Adapter:           ");
-            print_line(mc.vendor_description,80);
+            print_line(RM_PTR(const char,mc.vendor_description),80);
             printf("\n");
         }
         printf("    Media type:        ");
@@ -712,26 +756,26 @@ static void print_mac(const struct ndis_cct far *cct) {
         print_flags(mc.service_flags,mac_service_flags);
         printf("\n");
 
-        if (mc.multicast_list != NULL) {
-            uint16_t far *ml = mc.multicast_list;
+        if (mc.multicast_list != 0) {
+            const uint16_t RMFAR *ml = RM_PTR(const uint16_t,mc.multicast_list);
 
             printf("    Multicast list:    %u of %u\n",ml[1],ml[0]);
             for (i=0;i < ml[1] && i < ml[0] && i < 64;i++) {
                 printf("                       ");
-                print_address((uint8_t far*)(ml+2) + (i * 16U),mc.address_length);
+                print_address((const uint8_t RMFAR*)(ml+2) + (i * 16U),mc.address_length);
                 printf("\n");
             }
         }
     }
 
-    if (cct->status != NULL) {
-        len = *((uint16_t far*)cct->status);
+    if (cct->status != 0) {
+        len = *RM_PTR(const uint16_t,cct->status);
         if (len > sizeof(ms)) len = sizeof(ms);
         memset(&ms,0xFF,sizeof(ms)); /* 0xFFFFFFFF = counter not supported */
 
         /* the driver updates this from its interrupt handler */
         _disable();
-        _fmemcpy(&ms,cct->status,len);
+        rm_memcpy(&ms,RM_PTR(const void,cct->status),len);
         _enable();
 
         printf("    Status:            %s, %s, %s%s\n",
@@ -750,8 +794,8 @@ static void print_mac(const struct ndis_cct far *cct) {
     }
 }
 
-static void print_protocol(const struct ndis_cct far *cct) {
-    const struct ndis_protocol_char far *pc = (const struct ndis_protocol_char far*)cct->characteristics;
+static void print_protocol(const struct ndis_cct RMFAR *cct) {
+    const struct ndis_protocol_char RMFAR *pc = RM_PTR(const struct ndis_protocol_char,cct->characteristics);
 
     if (pc != NULL && pc->size >= 0x12 && valid_module_name(pc->type_name)) {
         printf("    Protocol type:     ");
@@ -762,15 +806,15 @@ static void print_protocol(const struct ndis_cct far *cct) {
 }
 
 /* address of the table, relative to the data segment of the module if it is in there */
-static void far *table_address(const struct ndis_cct far *cct) {
+static uint32_t table_address(const struct ndis_cct RMFAR *cct) {
     uint32_t l = far_linear(cct);
     uint32_t ds = (uint32_t)cct->module_ds << 4UL;
 
-    if (l >= ds && (l - ds) < 0x10000UL) return MK_FP(cct->module_ds,(unsigned int)(l - ds));
-    return MK_FP((unsigned int)(l >> 4UL),(unsigned int)(l & 0xFUL));
+    if (l >= ds && (l - ds) < 0x10000UL) return RM_MK(cct->module_ds,l - ds);
+    return RM_MK(l >> 4UL,l & 0xFUL);
 }
 
-static void print_module(const struct ndis_cct far *cct) {
+static void print_module(const struct ndis_cct RMFAR *cct) {
     const char *s;
 
     printf("  Module %u: ",cct->module_id);
@@ -782,7 +826,7 @@ static void print_module(const struct ndis_cct far *cct) {
         cct->ndis_major,cct->ndis_minor);
 
     s = device_from_segment(cct->module_ds);
-    if (*s == 0) s = device_from_segment(FP_SEG(cct->system_request));
+    if (*s == 0) s = device_from_segment(RM_SEG(cct->system_request));
     if (*s != 0) {
         printf("    DOS device:        %s\n",s);
     }
@@ -791,7 +835,7 @@ static void print_module(const struct ndis_cct far *cct) {
         if (*s != 0) printf("    Program:           %s\n",s);
     }
 
-    printf("    Memory:            table %Fp, data segment %04X\n",table_address(cct),cct->module_ds);
+    printf("    Memory:            table " RM_FMT ", data segment %04X\n",RM_ARG(table_address(cct)),cct->module_ds);
     printf("    Interface:         upper %s%s, lower %s%s\n",
         level_str(cct->upper_level),
         (cct->upper_level == 5 && cct->upper_type == 1) ? " (NetBIOS)" : "",
@@ -807,12 +851,12 @@ static void print_module(const struct ndis_cct far *cct) {
         print_protocol(cct);
 }
 
-static void print_vector(const struct ndis_cct far *cct) {
-    const struct ndis_mac_char far *mc = (const struct ndis_mac_char far*)cct->characteristics;
+static void print_vector(const struct ndis_cct RMFAR *cct) {
+    const struct ndis_mac_char RMFAR *mc = RM_PTR(const struct ndis_mac_char,cct->characteristics);
 
     printf("  Module %u: ",cct->module_id);
-    if (mc != NULL && mc->size >= 0x5A) print_line(mc->vendor_description,80);
-    printf(", table %Fp\n",table_address(cct));
+    if (mc != NULL && mc->size >= 0x5A) print_line(RM_PTR(const char,mc->vendor_description),80);
+    printf(", table " RM_FMT "\n",RM_ARG(table_address(cct)));
 }
 
 static void print_modules(void) {
@@ -844,33 +888,33 @@ static void print_modules(void) {
 
 /*------------------------------------------------------------------------------------------------*/
 
-static void print_config_image(struct ndis_config_module far *m) {
-    struct ndis_config_keyword far *k;
-    unsigned char far *p;
+static void print_config_image(struct ndis_config_module RMFAR *m) {
+    struct ndis_config_keyword RMFAR *k;
+    unsigned char RMFAR *p;
     unsigned int mc,kc,i;
 
-    for (mc=0;m != NULL && mc < 64;mc++,m = m->next) {
+    for (mc=0;m != NULL && mc < 64;mc++,m = RM_PTR(struct ndis_config_module,m->next)) {
         printf("  [");
         print_str(m->name,16);
         printf("]\n");
 
         k = &m->keyword;
-        for (kc=0;k != NULL && kc < 128;kc++,k = k->next) {
+        for (kc=0;k != NULL && kc < 128;kc++,k = RM_PTR(struct ndis_config_keyword,k->next)) {
             if (k->name[0] == 0) continue;
             printf("    ");
             print_str(k->name,16);
 
-            p = (unsigned char far*)(k+1);
+            p = (unsigned char RMFAR*)(k+1);
             for (i=0;i < k->count && i < 64;i++) {
-                uint16_t type = ((uint16_t far*)p)[0];
-                uint16_t len = ((uint16_t far*)p)[1];
+                uint16_t type = ((uint16_t RMFAR*)p)[0];
+                uint16_t len = ((uint16_t RMFAR*)p)[1];
 
                 p += 4;
                 printf("%s",i != 0 ? "," : " = ");
                 if (type == 0 && len >= 4)
-                    printf("%lu (0x%lX)",(unsigned long)(*((uint32_t far*)p)),(unsigned long)(*((uint32_t far*)p)));
+                    printf("%lu (0x%lX)",(unsigned long)(*((uint32_t RMFAR*)p)),(unsigned long)(*((uint32_t RMFAR*)p)));
                 else
-                    print_str((const char far*)p,len);
+                    print_str((const char RMFAR*)p,len);
                 p += len;
             }
             printf("\n");
@@ -894,7 +938,7 @@ static char boot_drive(void) {
     if (dos_version >= 0x400) {
         memset(&r,0,sizeof(r));
         r.w.ax = 0x3305;
-        intr(0x21,&r);
+        rm_intr(0x21,&r);
         if (r.h.dl >= 1 && r.h.dl <= 26) return (char)('A' + r.h.dl - 1);
     }
 
@@ -964,13 +1008,13 @@ static void print_config(void) {
     FILE *fp;
 
     if (protman_fd >= 0) {
-        memset(&req,0,sizeof(req));
+        memset(&low->req,0,sizeof(low->req));
         st = protman_request(PM_GETPROTOCOLMANAGERINFO);
     }
 
-    if (st == 0 && req.pointer1 != NULL) {
-        printf("\nConfiguration, from the Protocol Manager (NDIS %x.%02x):\n",req.word1 & 0xFF,req.word1 >> 8);
-        print_config_image((struct ndis_config_module far*)req.pointer1);
+    if (st == 0 && low->req.pointer1 != 0) {
+        printf("\nConfiguration, from the Protocol Manager (NDIS %x.%02x):\n",low->req.word1 & 0xFF,low->req.word1 >> 8);
+        print_config_image(RM_PTR(struct ndis_config_module,low->req.pointer1));
     }
     else if (find_protocol_ini() && (fp=fopen(protocol_ini_path,"r")) != NULL) {
         printf("\nConfiguration, from %s:\n",protocol_ini_path);
@@ -992,55 +1036,57 @@ static void print_config(void) {
 
 /*------------------------------------------------------------------------------------------------*/
 
-/* is there something other than nothing or the BIOS on this interrupt? */
-static unsigned char far *int_handler(uint8_t n) {
-    unsigned char far *p = *((unsigned char far* far*)MK_FP(0,(unsigned int)n * 4U));
+/* is there something other than nothing or the BIOS on this interrupt? returns the vector, or 0 */
+static uint32_t int_handler(uint8_t n) {
+    const uint32_t v = RM_VECTOR(n);
 
-    if (p == NULL || FP_SEG(p) >= 0xF000U) return NULL;
-    if (*p == 0xCF/*IRET*/) return NULL;
-    return p;
+    if (v == 0 || RM_SEG(v) >= 0xF000U) return 0;
+    if (*RM_PTR(const uint8_t,v) == 0xCF/*IRET*/) return 0;
+    return v;
 }
 
-static uint8_t netbios_call(struct netbios_ncb *ncb) {
+/* issue the command in low->ncb */
+static uint8_t netbios_call(void) {
+    const uint32_t ncb = RM_FROM_PTR(&low->ncb);
     union REGPACK r;
 
     memset(&r,0,sizeof(r));
-    r.w.bx = FP_OFF((void far*)ncb);
-    r.w.es = FP_SEG((void far*)ncb);
-    intr(0x5C,&r);
-    return ncb->retcode;
+    r.w.bx = RM_OFF(ncb);
+    r.w.es = RM_SEG(ncb);
+    rm_intr(0x5C,&r);
+    return low->ncb.retcode;
 }
 
 static void print_netbios(void) {
-    static struct netbios_ncb ncb;
-    static uint8_t ast[60 + (18 * 24)];
+    struct netbios_ncb *ncb = &low->ncb;
+    uint8_t *ast = low->ast;
     unsigned int lana,i,names,found = 0;
     uint8_t rc;
 
     printf("  NetBIOS:             ");
-    if (int_handler(0x5C) == NULL) {
+    if (int_handler(0x5C) == 0) {
         printf("no\n");
         return;
     }
-    printf("INT 5Ch handler at %Fp\n",(void far*)int_handler(0x5C));
+    printf("INT 5Ch handler at " RM_FMT "\n",RM_ARG(int_handler(0x5C)));
 
     for (lana=0;lana < 8;lana++) {
         /* an invalid command returns error 3 if there is a NetBIOS for this LANA. The first one is not always 0,
          * and a driver may pass a call for a LANA it does not have to a handler that does nothing. */
-        memset(&ncb,0,sizeof(ncb));
-        ncb.command = 0x7F;
-        ncb.lana_num = lana;
-        if (netbios_call(&ncb) != 0x03) continue;
+        memset(ncb,0,sizeof(*ncb));
+        ncb->command = 0x7F;
+        ncb->lana_num = lana;
+        if (netbios_call() != 0x03) continue;
 
-        memset(&ncb,0,sizeof(ncb));
-        memset(ast,0,sizeof(ast));
-        ncb.command = 0x33; /* adapter status, wait */
-        ncb.lana_num = lana;
-        ncb.buffer = (void far*)ast;
-        ncb.length = sizeof(ast);
-        memset(ncb.callname,' ',16);
-        ncb.callname[0] = '*'; /* this computer */
-        rc = netbios_call(&ncb);
+        memset(ncb,0,sizeof(*ncb));
+        memset(ast,0,sizeof(low->ast));
+        ncb->command = 0x33; /* adapter status, wait */
+        ncb->lana_num = lana;
+        ncb->buffer = RM_FROM_PTR(ast);
+        ncb->length = sizeof(low->ast);
+        memset(ncb->callname,' ',16);
+        ncb->callname[0] = '*'; /* this computer */
+        rc = netbios_call();
         if (rc != 0x00 && rc != 0x06/*incomplete, more names than room*/) continue;
 
         found++;
@@ -1057,7 +1103,7 @@ static void print_netbios(void) {
             /* the last byte is the type, by the convention Microsoft uses */
             while (j > 0 && n[j-1] == ' ') j--;
             printf("      ");
-            print_str((const char far*)n,j);
+            print_str((const char RMFAR*)n,j);
             printf("%*s <%02X>%s\n",(int)(16 - j),"",n[15],(n[17] & 0x80) ? " group" : "");
         }
     }
@@ -1066,24 +1112,24 @@ static void print_netbios(void) {
 }
 
 static void print_packet_drivers(void) {
-    unsigned char far *p;
     union REGPACK r;
     unsigned int i;
+    uint32_t v;
 
     /* DIS_PKT and others provide the packet driver interface on top of NDIS */
     for (i=0x60;i <= 0x80;i++) {
-        p = *((unsigned char far* far*)MK_FP(0,i * 4U));
-        if (p == NULL || FP_OFF(p) > 0xFFF0U) continue;
-        if (_fmemcmp(p+3,"PKT DRVR",8) != 0) continue;
+        v = RM_VECTOR(i);
+        if (v == 0 || RM_OFF(v) > 0xFFF0U) continue;
+        if (rm_memcmp(RM_PTR(const unsigned char,v)+3,"PKT DRVR",8) != 0) continue;
 
         printf("  Packet driver:       INT %02Xh",i);
 
         memset(&r,0,sizeof(r));
         r.w.ax = 0x01FF; /* driver_info */
-        intr(i,&r);
+        rm_intr(i,&r);
         if (!(r.w.flags & 1/*CF*/)) {
             printf(", class %u, \"",r.h.ch);
-            print_str((const char far*)MK_FP(r.w.ds,r.w.si),40);
+            print_str(RM_PTR(const char,RM_MK(r.w.ds,r.w.si)),40);
             printf("\"");
         }
         printf("\n");
@@ -1105,12 +1151,12 @@ static void print_upper(void) {
 
     memset(&r,0,sizeof(r));
     r.w.ax = 0x1100;
-    intr(0x2F,&r);
+    rm_intr(0x2F,&r);
     printf("  Network redirector:  %s\n",r.h.al == 0xFF ? "yes" : "no");
 
     memset(&r,0,sizeof(r));
     r.w.ax = 0xB800;
-    intr(0x2F,&r);
+    rm_intr(0x2F,&r);
     if (r.h.al != 0) {
         printf("  Microsoft network:   ");
         print_flags(r.w.bx,network_flags);
@@ -1119,7 +1165,7 @@ static void print_upper(void) {
 
     memset(&r,0,sizeof(r));
     r.w.ax = 0x7A00;
-    intr(0x2F,&r);
+    rm_intr(0x2F,&r);
     printf("  IPX:                 %s\n",r.h.al == 0xFF ? "yes" : "no");
 
     print_netbios();
@@ -1139,7 +1185,15 @@ int main(int argc,char **argv) {
     probe_dos();
     dos_list_of_lists();
 
-    if (*((uint32_t far*)MK_FP(0,0x2F*4)) == 0UL) {
+#if TARGET_MSDOS == 32
+    low = (struct ndis_low*)rm_alloc(sizeof(*low));
+    if (low == NULL) {
+        printf("Not enough memory below 1MB\n");
+        return 1;
+    }
+#endif
+
+    if (RM_VECTOR(0x2F) == 0) {
         printf("No INT 2Fh handler, this version of DOS is too old\n");
         return 1;
     }

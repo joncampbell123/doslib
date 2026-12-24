@@ -17,6 +17,9 @@
  *  - IPX keeps pointers to our packet buffers while the socket is open. The program must not terminate without
  *    closing it, or IPX will write to memory that belongs to something else. Therefore the console is only used
  *    through INT 21h AH=06h, which does not check for CTRL+C, as long as the socket is open.
+ *
+ *  - IPX is real mode code. The 32-bit version calls it through DPMI, and everything IPX reads or writes is in memory
+ *    below 1MB. IPX never calls this program, we look at the "in use" flag of the ECB instead.
  */
 
 #include <stdlib.h>
@@ -28,6 +31,7 @@
 #include <dos.h>
 
 #include <hw/dos/dos.h>
+#include <hw/dos/rmcall.h>
 
 /* any number from 4000h to 7FFFh is free to use, 8000h and up are assigned by Novell */
 #define CHAT_SOCKET         0x6D43U
@@ -70,15 +74,15 @@ struct ipx_header {                         /* all numbers are big endian */
 };                                          /* =0x1E */
 
 struct ipx_ecb {                            /* Event Control Block */
-    void far*               link;           /* +0x00 */
-    void far*               esr;            /* +0x04 function to call when done, NULL = none */
+    uint32_t                link;           /* +0x00 real mode pointer */
+    uint32_t                esr;            /* +0x04 real mode function to call when done, 0 = none */
     volatile uint8_t        in_use;         /* +0x08 0 = done */
     volatile uint8_t        completion;     /* +0x09 0 = OK */
     uint16_t                socket;         /* +0x0A big endian */
     uint8_t                 workspace[16];  /* +0x0C */
     uint8_t                 immediate[6];   /* +0x1C node to send to, on this network */
     uint16_t                fragments;      /* +0x22 */
-    void far*               frag_ptr;       /* +0x24 */
+    uint32_t                frag_ptr;       /* +0x24 real mode pointer */
     uint16_t                frag_len;       /* +0x28 */
 };                                          /* =0x2A */
 
@@ -87,20 +91,30 @@ struct chat_packet {
     char                    sig[CHAT_SIG_LEN];
     char                    text[MAX_TEXT];
 };
+
+/* everything that IPX gets a pointer to */
+struct ipx_low {
+    struct ipx_ecb          rx_ecb[LISTEN_COUNT];
+    struct chat_packet      rx_pkt[LISTEN_COUNT];
+    struct ipx_ecb          tx_ecb;
+    struct chat_packet      tx_pkt;
+    struct ipx_addr         my_addr;
+    uint8_t                 peer_immediate[6];
+};
 #pragma pack(pop)
 
 #define CHAT_OVERHEAD       (sizeof(struct ipx_header) + CHAT_SIG_LEN)
 
-static void far*            ipx_entry = NULL;
+static uint32_t             ipx_entry = 0;  /* real mode pointer */
 
-static struct ipx_ecb       rx_ecb[LISTEN_COUNT];
-static struct chat_packet   rx_pkt[LISTEN_COUNT];
-static struct ipx_ecb       tx_ecb;
-static struct chat_packet   tx_pkt;
+#if TARGET_MSDOS == 32
+static struct ipx_low*      low = NULL;     /* below 1MB */
+#else
+static struct ipx_low       low_data;
+# define low                (&low_data)
+#endif
 
-static struct ipx_addr      my_addr;
 static struct ipx_addr      peer_addr;      /* where to send to */
-static uint8_t              peer_immediate[6];
 static uint8_t              peer_only = 0;  /* chat with peer_addr only */
 
 static char                 input[MAX_TEXT];
@@ -112,78 +126,57 @@ static uint16_t be16(uint16_t v) {
 
 /*------------------------------------------------------------------------------------------------*/
 
-/* Call IPX. The documentation does not promise that any registers are preserved.
- * es_si and es_di must have the same segment, if both are used. Returns AX. */
-static uint16_t ipx_call(uint16_t func,uint16_t r_ax,uint16_t r_dx,void far *es_si,void far *es_di) {
-    uint16_t r_es = FP_SEG(es_si),r_si = FP_OFF(es_si),r_di = FP_OFF(es_di);
-    void far *entry = ipx_entry;
+/* Call IPX. es_si and es_di must point into struct ipx_low, or be NULL if the function does not use them.
+ * Returns AX. */
+static uint16_t ipx_call(uint16_t func,uint16_t r_ax,uint16_t r_dx,const void *es_si,const void *es_di) {
+    const uint32_t base = RM_FROM_PTR(low);
+    union REGPACK r;
 
-    __asm {
-        push    ds
-        push    es
-        push    si
-        push    di
-        push    bx
-        push    cx
-        push    dx
-        push    bp
-        mov     ax,r_ax
-        mov     bx,func
-        mov     dx,r_dx
-        mov     si,r_si
-        mov     di,r_di
-        mov     es,r_es
-        cld
-        call    dword ptr [entry]
-        cld
-        pop     bp
-        mov     r_ax,ax
-        pop     dx
-        pop     cx
-        pop     bx
-        pop     di
-        pop     si
-        pop     es
-        pop     ds
-    }
-
-    return r_ax;
+    memset(&r,0,sizeof(r));
+    r.w.ax = r_ax;
+    r.w.bx = func;
+    r.w.dx = r_dx;
+    r.w.ds = r.w.es = RM_SEG(base);
+    if (es_si != NULL) r.w.si = RM_OFF(base) + (uint16_t)((const char*)es_si - (const char*)low);
+    if (es_di != NULL) r.w.di = RM_OFF(base) + (uint16_t)((const char*)es_di - (const char*)low);
+    rm_farcall(ipx_entry,&r);
+    return r.w.ax;
 }
 
 static int ipx_detect(void) {
     union REGPACK r;
 
-    if (*((uint32_t far*)MK_FP(0,0x2F*4)) == 0UL) return 0; /* DOS 2.x */
+    if (RM_VECTOR(0x2F) == 0) return 0; /* DOS 2.x */
 
     memset(&r,0,sizeof(r));
     r.w.ax = 0x7A00;
-    intr(0x2F,&r);
+    rm_intr(0x2F,&r);
     if (r.h.al != 0xFF) return 0;
 
-    ipx_entry = MK_FP(r.w.es,r.w.di);
+    ipx_entry = RM_MK(r.w.es,r.w.di);
     return 1;
 }
 
 static void ipx_listen(unsigned int i) {
-    struct ipx_ecb *e = &rx_ecb[i];
+    struct ipx_ecb *e = &low->rx_ecb[i];
 
     memset(e,0,sizeof(*e));
     e->socket = be16(CHAT_SOCKET);
     e->fragments = 1;
-    e->frag_ptr = (void far*)(&rx_pkt[i]);
-    e->frag_len = sizeof(rx_pkt[i]);
-    ipx_call(IPX_LISTEN,0,0,(void far*)e,NULL);
+    e->frag_ptr = RM_FROM_PTR(&low->rx_pkt[i]);
+    e->frag_len = sizeof(low->rx_pkt[i]);
+    ipx_call(IPX_LISTEN,0,0,e,NULL);
 }
 
 static void ipx_cancel(struct ipx_ecb *e) {
-    if (e->in_use != 0) ipx_call(IPX_CANCEL,0,0,(void far*)e,NULL);
+    if (e->in_use != 0) ipx_call(IPX_CANCEL,0,0,e,NULL);
 }
 
 static void chat_close(void) {
     unsigned int i;
 
-    ipx_cancel(&tx_ecb);
-    for (i=0;i < LISTEN_COUNT;i++) ipx_cancel(&rx_ecb[i]);
+    ipx_cancel(&low->tx_ecb);
+    for (i=0;i < LISTEN_COUNT;i++) ipx_cancel(&low->rx_ecb[i]);
     ipx_call(IPX_CLOSE_SOCKET,0,be16(CHAT_SOCKET),NULL,NULL);
 }
 
@@ -209,7 +202,7 @@ static int con_key(void) {
     memset(&r,0,sizeof(r));
     r.h.ah = 0x06;
     r.h.dl = 0xFF;
-    intr(0x21,&r);
+    rm_intr(0x21,&r);
     return (r.w.flags & 0x40/*ZF*/) ? -1 : (int)r.h.al;
 }
 
@@ -292,14 +285,14 @@ static void chat_receive(void) {
     unsigned int i,len;
 
     for (i=0;i < LISTEN_COUNT;i++) {
-        const struct chat_packet *p = &rx_pkt[i];
+        const struct chat_packet *p = &low->rx_pkt[i];
 
-        if (rx_ecb[i].in_use != 0) continue;
+        if (low->rx_ecb[i].in_use != 0) continue;
 
         len = be16(p->h.length);
-        if (rx_ecb[i].completion == 0 && len > CHAT_OVERHEAD && len <= sizeof(*p) &&
+        if (low->rx_ecb[i].completion == 0 && len > CHAT_OVERHEAD && len <= sizeof(*p) &&
             !memcmp(p->sig,CHAT_SIG,CHAT_SIG_LEN) &&
-            !same_addr(&p->h.src,&my_addr) && /* some drivers let us hear our own broadcast */
+            !same_addr(&p->h.src,&low->my_addr) && /* some drivers let us hear our own broadcast */
             (!peer_only || same_addr(&p->h.src,&peer_addr))) {
             input_erase();
             print_message(&p->h.src,p->text,len - CHAT_OVERHEAD);
@@ -314,31 +307,31 @@ static void chat_receive(void) {
 static uint8_t chat_send(const char *text,unsigned int len) {
     uint16_t start;
 
-    memset(&tx_pkt.h,0,sizeof(tx_pkt.h));
-    tx_pkt.h.type = 4; /* packet exchange. IPX fills in the checksum, length, and source */
-    tx_pkt.h.dst = peer_addr;
-    tx_pkt.h.dst_socket = be16(CHAT_SOCKET);
-    memcpy(tx_pkt.sig,CHAT_SIG,CHAT_SIG_LEN);
-    memcpy(tx_pkt.text,text,len);
+    memset(&low->tx_pkt.h,0,sizeof(low->tx_pkt.h));
+    low->tx_pkt.h.type = 4; /* packet exchange. IPX fills in the checksum, length, and source */
+    low->tx_pkt.h.dst = peer_addr;
+    low->tx_pkt.h.dst_socket = be16(CHAT_SOCKET);
+    memcpy(low->tx_pkt.sig,CHAT_SIG,CHAT_SIG_LEN);
+    memcpy(low->tx_pkt.text,text,len);
 
-    memset(&tx_ecb,0,sizeof(tx_ecb));
-    tx_ecb.socket = be16(CHAT_SOCKET);
-    memcpy(tx_ecb.immediate,peer_immediate,6);
-    tx_ecb.fragments = 1;
-    tx_ecb.frag_ptr = (void far*)(&tx_pkt);
-    tx_ecb.frag_len = CHAT_OVERHEAD + len;
-    ipx_call(IPX_SEND,0,0,(void far*)(&tx_ecb),NULL);
+    memset(&low->tx_ecb,0,sizeof(low->tx_ecb));
+    low->tx_ecb.socket = be16(CHAT_SOCKET);
+    memcpy(low->tx_ecb.immediate,low->peer_immediate,6);
+    low->tx_ecb.fragments = 1;
+    low->tx_ecb.frag_ptr = RM_FROM_PTR(&low->tx_pkt);
+    low->tx_ecb.frag_len = CHAT_OVERHEAD + len;
+    ipx_call(IPX_SEND,0,0,&low->tx_ecb,NULL);
 
     start = ipx_call(IPX_INTERVAL,0,0,NULL,NULL);
-    while (tx_ecb.in_use != 0) {
+    while (low->tx_ecb.in_use != 0) {
         ipx_call(IPX_RELINQUISH,0,0,NULL,NULL);
         if ((uint16_t)(ipx_call(IPX_INTERVAL,0,0,NULL,NULL) - start) >= SEND_TIMEOUT) {
-            ipx_cancel(&tx_ecb);
+            ipx_cancel(&low->tx_ecb);
             return 0xFC; /* same as canceled */
         }
     }
 
-    return tx_ecb.completion;
+    return low->tx_ecb.completion;
 }
 
 static void input_enter(void) {
@@ -348,7 +341,7 @@ static void input_enter(void) {
 
     err = chat_send(input,input_len);
     input_erase();
-    print_message(&my_addr,input,input_len);
+    print_message(&low->my_addr,input,input_len);
     if (err != 0) {
         char tmp[48];
 
@@ -444,29 +437,37 @@ int main(int argc,char **argv) {
 
     probe_dos();
 
+#if TARGET_MSDOS == 32
+    low = (struct ipx_low*)rm_alloc(sizeof(*low));
+    if (low == NULL) {
+        printf("Not enough memory below 1MB\n");
+        return 1;
+    }
+#endif
+
     if (!ipx_detect()) {
         printf("IPX is not installed\n");
         return 1;
     }
 
-    ipx_call(IPX_GET_ADDRESS,0,0,(void far*)(&my_addr),NULL);
-    if (net_is_zero(&peer_addr)) memcpy(peer_addr.net,my_addr.net,4);
+    ipx_call(IPX_GET_ADDRESS,0,0,&low->my_addr,NULL);
+    if (net_is_zero(&peer_addr)) memcpy(peer_addr.net,low->my_addr.net,4);
 
-    if (peer_only && same_addr(&peer_addr,&my_addr)) {
-        printf("%s is the address of this computer\n",addr_str(&my_addr));
+    if (peer_only && same_addr(&peer_addr,&low->my_addr)) {
+        printf("%s is the address of this computer\n",addr_str(&low->my_addr));
         return 1;
     }
 
     /* the node to send to is the router, if the address is on another network */
-    tx_pkt.h.dst = peer_addr;
-    tx_pkt.h.dst_socket = be16(CHAT_SOCKET);
-    err = (uint8_t)ipx_call(IPX_LOCAL_TARGET,0,0,(void far*)(&tx_pkt.h.dst),(void far*)peer_immediate);
+    low->tx_pkt.h.dst = peer_addr;
+    low->tx_pkt.h.dst_socket = be16(CHAT_SOCKET);
+    err = (uint8_t)ipx_call(IPX_LOCAL_TARGET,0,0,&low->tx_pkt.h.dst,low->peer_immediate);
     if (err != 0) {
         printf("No route to %s\n",addr_str(&peer_addr));
         return 1;
     }
 
-    printf("Your IPX address is %s\n",addr_str(&my_addr));
+    printf("Your IPX address is %s\n",addr_str(&low->my_addr));
     if (peer_only) printf("Chat with %s only.",addr_str(&peer_addr));
     else printf("Chat with everyone on this network.");
     printf(" ENTER sends the message, ESC exits.\n\n");

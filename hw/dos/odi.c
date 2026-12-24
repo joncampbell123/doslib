@@ -21,6 +21,8 @@
  *
  *  - LSL 1.x has function numbers up to 1Ah only. LSL 2.x can also report which stacks are bound to a board.
  *
+ * All of that is real mode code. The 32-bit version of this program calls it through DPMI, see rmcall.h.
+ *
  * Nothing here changes the state of the network. Only functions that return information are called.
  */
 
@@ -37,10 +39,7 @@
 #include <dos.h>
 
 #include <hw/dos/dos.h>
-
-#if defined(TARGET_WINDOWS) || defined(TARGET_OS2) || TARGET_MSDOS != 16
-# error this is a 16-bit real mode MS-DOS program
-#endif
+#include <hw/dos/rmcall.h>
 
 /* LSL initialization entry point */
 #define LSLINIT_GET_PROTSUP_ENTRY               0x02
@@ -73,6 +72,7 @@
 #define STACKID_PRESCAN                         0xFFFE
 #define STACKID_DEFAULT                         0xFFFF
 
+/* NTS: the pointers in these tables are real mode pointers, see RM_PTR() */
 #pragma pack(push,1)
 struct lsl_config {
     uint8_t                 table_major;            /* +0x00 */
@@ -98,13 +98,13 @@ struct mlid_config {
     uint16_t                max_packet_size;        /* +0x28 */
     uint16_t                best_data_size;         /* +0x2A */
     uint16_t                worst_data_size;        /* +0x2C */
-    uint8_t far*            card_long_name;         /* +0x2E */
-    uint8_t far*            card_short_name;        /* +0x32 */
-    uint8_t far*            frame_string;           /* +0x36 */
+    uint32_t                card_long_name;         /* +0x2E */
+    uint32_t                card_short_name;        /* +0x32 */
+    uint32_t                frame_string;           /* +0x36 */
     uint16_t                reserved0;              /* +0x3A */
     uint16_t                frame_id;               /* +0x3C */
     uint16_t                transport_time;         /* +0x3E */
-    void far*               route_handler;          /* +0x40 */
+    uint32_t                route_handler;          /* +0x40 */
     uint16_t                lookahead_size;         /* +0x44 */
     uint16_t                line_speed;             /* +0x46 */
     uint8_t                 reserved1[6];           /* +0x48 */
@@ -114,7 +114,7 @@ struct mlid_config {
     uint8_t                 mlid_minor;             /* +0x51 */
     uint16_t                flags;                  /* +0x52 */
     uint16_t                send_retries;           /* +0x54 */
-    void far*               link;                   /* +0x56 */
+    uint32_t                link;                   /* +0x56 */
     uint16_t                sharing_flags;          /* +0x5A */
     uint16_t                slot;                   /* +0x5C */
     uint16_t                io_address1;            /* +0x5E */
@@ -134,14 +134,14 @@ struct mlid_config {
 struct stack_config {
     uint8_t                 table_major;            /* +0x00 */
     uint8_t                 table_minor;            /* +0x01 */
-    uint8_t far*            long_name;              /* +0x02 */
-    uint8_t far*            short_name;             /* +0x06 */
+    uint32_t                long_name;              /* +0x02 */
+    uint32_t                short_name;             /* +0x06 */
     uint8_t                 stack_major;            /* +0x0A */
     uint8_t                 stack_minor;            /* +0x0B */
 };
 
 /* the LSL, MLID and protocol stack statistics tables all begin like this, followed by
- * uint32_t counter[num_counters], uint16_t num_custom, uint32_t custom[num_custom], uint8_t far* name[num_custom] */
+ * uint32_t counter[num_counters], uint16_t num_custom, uint32_t custom[num_custom], uint32_t     name[num_custom] */
 struct odi_stats {
     uint8_t                 table_major;            /* +0x00 */
     uint8_t                 table_minor;            /* +0x01 */
@@ -150,103 +150,71 @@ struct odi_stats {
 };
 
 struct stack_chain {
-    struct stack_chain far* link;                   /* +0x00 */
+    uint32_t                link;                   /* +0x00 */
     uint16_t                board_number;           /* +0x04 */
     uint16_t                position;               /* +0x06 */
-    void far*               handler;                /* +0x08 */
-    void far*               control;                /* +0x0C */
+    uint32_t                handler;                /* +0x08 */
+    uint32_t                control;                /* +0x0C */
     uint16_t                stack_id;               /* +0x10 */
     uint16_t                mask;                   /* +0x12 */
     uint32_t                reserved;               /* +0x14 */
 };
-#pragma pack(pop)
 
-struct regs {
-    uint16_t                ax,bx,cx,dx,si,di,ds,es;
+/* everything that real mode code gets a pointer to */
+struct odi_low {
+    uint32_t                entry[2];               /* LSL: protocol support, general services */
+    uint8_t                 pid[6];
+    uint8_t                 ipx_addr[10];
+    char                    env[41];
 };
+#pragma pack(pop)
 
 #define MAX_BOARDS              32
 #define MAX_STACKS              32
 
 static uint8_t                  lsl_mux = 0;
-static void far*                lsl_init_entry = NULL;
-static void far*                lsl_entry[2] = {NULL,NULL}; /* protocol support, general services */
+static uint32_t                 lsl_init_entry = 0;
+static uint32_t                 lsl_entry[2] = {0,0}; /* protocol support, general services */
 static struct lsl_config        lsl;
 static unsigned int             board_count = 0;
 static uint8_t                  board_present[MAX_BOARDS];
 static unsigned int             stack_count = 0;
-static uint8_t far*             stack_name[MAX_STACKS]; /* NULL if no stack */
+static uint8_t                  stack_present[MAX_STACKS];
+static uint32_t                 stack_name[MAX_STACKS]; /* real mode pointer */
 
-/* call a far entry point with registers. the ODI specification says DS, BP, SS and SP are preserved. */
-static void entry_call(void far *entry,struct regs *r) {
-    uint16_t r_ax = r->ax,r_bx = r->bx,r_cx = r->cx,r_dx = r->dx;
-    uint16_t r_si = r->si,r_di = r->di,r_ds = r->ds,r_es = r->es;
-    void far *r_entry = entry;
+#if TARGET_MSDOS == 32
+static struct odi_low*          low = NULL; /* below 1MB */
+#else
+static struct odi_low           low_data;
+# define low                    (&low_data)
+#endif
 
-    __asm {
-        push    ds
-        push    es
-        push    si
-        push    di
-        push    ax
-        push    bx
-        push    cx
-        push    dx
-        mov     ax,r_ax
-        mov     bx,r_bx
-        mov     cx,r_cx
-        mov     dx,r_dx
-        mov     si,r_si
-        mov     di,r_di
-        mov     es,r_es
-        mov     ds,r_ds
-        cld
-        call    dword ptr [r_entry]
-        mov     r_ax,ax
-        mov     r_bx,bx
-        mov     r_cx,cx
-        mov     r_dx,dx
-        mov     r_si,si
-        mov     r_di,di
-        mov     r_es,es
-        mov     r_ds,ds
-        cld
-        pop     dx
-        pop     cx
-        pop     bx
-        pop     ax
-        pop     di
-        pop     si
-        pop     es
-        pop     ds
-    }
-
-    r->ax = r_ax; r->bx = r_bx; r->cx = r_cx; r->dx = r_dx;
-    r->si = r_si; r->di = r_di; r->ds = r_ds; r->es = r_es;
-}
-
-/* set up registers so that DS and ES are our data segment */
-static void clear_regs(struct regs *r) {
+/* clear the registers, DS and ES are the segment of struct odi_low */
+static void clear_regs(union REGPACK *r) {
     memset(r,0,sizeof(*r));
-    r->ds = r->es = FP_SEG((void far*)(&lsl));
+    r->w.ds = r->w.es = RM_SEG(RM_FROM_PTR(low));
 }
 
-/* call a function that takes AX and CX, and returns a pointer in ES:SI. returns NULL on failure. */
-static void far *get_pointer(void far *entry,uint16_t func,uint16_t ax,uint16_t cx,uint16_t *status) {
-    struct regs r;
+/* call a function that takes AX and CX, and returns a pointer in ES:SI. returns 0 on failure. */
+static uint32_t get_pointer(uint32_t entry,uint16_t func,uint16_t ax,uint16_t cx,uint16_t *status) {
+    union REGPACK r;
 
     clear_regs(&r);
-    r.ax = ax;
-    r.bx = func;
-    r.cx = cx;
-    entry_call(entry,&r);
-    if (status != NULL) *status = r.ax;
-    return (r.ax == LSL_SUCCESSFUL) ? MK_FP(r.es,r.si) : NULL;
+    r.w.ax = ax;
+    r.w.bx = func;
+    r.w.cx = cx;
+    rm_farcall(entry,&r);
+    if (status != NULL) *status = r.w.ax;
+    return (r.w.ax == LSL_SUCCESSFUL) ? RM_MK(r.w.es,r.w.si) : 0;
+}
+
+static const struct stack_config RMFAR *get_stack_config(uint32_t ctl) {
+    return RM_PTR(const struct stack_config,get_pointer(ctl,GET_STACK_CONFIGURATION,0,0,NULL));
 }
 
 /*------------------------------------------------------------------------------------------------*/
 
-static void print_str(const char far *s,unsigned int max) {
+static void print_str(const char RMFAR *s,unsigned int max) {
     unsigned char c;
 
     while (max-- != 0 && (c=(unsigned char)(*s++)) != 0)
@@ -254,14 +222,16 @@ static void print_str(const char far *s,unsigned int max) {
 }
 
 /* strings in ODI tables have a length byte, and a NUL at the end */
-static void print_lstr(const uint8_t far *s) {
+static void print_lstr(uint32_t v) {
+    const uint8_t RMFAR *s = RM_PTR(const uint8_t,v);
+
     if (s == NULL)
         printf("(none)");
     else
-        print_str((const char far*)(s+1),s[0]);
+        print_str((const char RMFAR*)(s+1),s[0]);
 }
 
-static void print_bytes(const uint8_t far *a,unsigned int len,const char *sep) {
+static void print_bytes(const uint8_t *a,unsigned int len,const char *sep) {
     unsigned int i;
 
     for (i=0;i < len;i++) printf("%s%02X",i != 0 ? sep : "",a[i]);
@@ -285,28 +255,29 @@ static void print_flags(uint16_t v,const struct flagname *f) {
     if (c == 0) printf("none");
 }
 
-static void print_stats(const struct odi_stats far *st,const char **names,unsigned int name_count) {
-    const uint32_t far *ctr;
-    const uint32_t far *custom;
-    uint8_t far* far *custom_name;
+static void print_stats(uint32_t table,const char **names,unsigned int name_count) {
+    const struct odi_stats RMFAR *st = RM_PTR(const struct odi_stats,table);
+    const uint32_t RMFAR *ctr;
+    const uint32_t RMFAR *custom;
+    const uint32_t RMFAR *custom_name;
     unsigned int i,count;
 
     if (st == NULL || st->num_counters > 32) return;
 
-    ctr = (const uint32_t far*)(st+1);
+    ctr = (const uint32_t RMFAR*)(st+1);
     for (i=0;i < st->num_counters && i < name_count;i++) {
         if (!(st->valid_mask & (0x80000000UL >> (uint32_t)i)))
             printf("    %-29s%lu\n",names[i],(unsigned long)ctr[i]);
     }
 
     ctr += st->num_counters;
-    count = *((const uint16_t far*)ctr);
+    count = *((const uint16_t RMFAR*)ctr);
     if (count > 64) return;
-    custom = (const uint32_t far*)((const uint16_t far*)ctr + 1);
-    custom_name = (uint8_t far* far*)(custom + count);
+    custom = (const uint32_t RMFAR*)((const uint16_t RMFAR*)ctr + 1);
+    custom_name = custom + count;
     for (i=0;i < count;i++) {
-        const uint8_t far *n = custom_name[i];
-        unsigned int l = (n != NULL) ? n[0] : 6;
+        const uint32_t n = custom_name[i];
+        const unsigned int l = (n != 0) ? *RM_PTR(const uint8_t,n) : 6;
 
         printf("    ");
         print_lstr(n);
@@ -317,27 +288,28 @@ static void print_stats(const struct odi_stats far *st,const char **names,unsign
 /*------------------------------------------------------------------------------------------------*/
 
 static int find_lsl(void) {
+    const uint32_t p_entry = RM_FROM_PTR(low->entry);
     union REGPACK r;
-    struct regs c;
     unsigned int m;
 
     for (m=0xC0;m <= 0xFF;m++) {
-        memset(&r,0,sizeof(r));
+        clear_regs(&r);
         r.w.ax = m << 8U;
-        r.w.ds = r.w.es = FP_SEG((void far*)(&lsl));
-        intr(0x2F,&r);
+        rm_intr(0x2F,&r);
         if (r.h.al != 0xFF) continue;
-        if (_fmemcmp(MK_FP(r.w.es,r.w.si),"LINKSUP$",8) != 0) continue;
+        if (rm_memcmp(RM_PTR(const char,RM_MK(r.w.es,r.w.si)),"LINKSUP$",8) != 0) continue;
 
         lsl_mux = (uint8_t)m;
-        lsl_init_entry = MK_FP(r.w.dx,r.w.bx);
+        lsl_init_entry = RM_MK(r.w.dx,r.w.bx);
 
-        clear_regs(&c);
-        c.bx = LSLINIT_GET_PROTSUP_ENTRY;
-        c.es = FP_SEG((void far*)lsl_entry);
-        c.si = FP_OFF((void far*)lsl_entry);
-        entry_call(lsl_init_entry,&c);
-        return lsl_entry[0] != NULL;
+        clear_regs(&r);
+        r.w.bx = LSLINIT_GET_PROTSUP_ENTRY;
+        r.w.es = RM_SEG(p_entry);
+        r.w.si = RM_OFF(p_entry);
+        rm_farcall(lsl_init_entry,&r);
+        lsl_entry[0] = low->entry[0];
+        lsl_entry[1] = low->entry[1];
+        return lsl_entry[0] != 0;
     }
 
     return 0;
@@ -357,17 +329,17 @@ static const char *lsl_counters[] = {
 };
 
 static void print_lsl(void) {
-    void far *p;
+    uint32_t p;
 
     printf("Link Support Layer (LSL):\n");
     printf("  Multiplex number:    INT 2Fh AH=%02Xh\n",lsl_mux);
-    printf("  Entry points:        init %Fp, protocol %Fp, general %Fp\n",
-        lsl_init_entry,lsl_entry[0],lsl_entry[1]);
+    printf("  Entry points:        init " RM_FMT ", protocol " RM_FMT ", general " RM_FMT "\n",
+        RM_ARG(lsl_init_entry),RM_ARG(lsl_entry[0]),RM_ARG(lsl_entry[1]));
 
     memset(&lsl,0,sizeof(lsl));
     p = get_pointer(lsl_entry[0],PROTSUP_GET_LSL_CONFIG,0,0,NULL);
-    if (p != NULL) {
-        _fmemcpy(&lsl,p,sizeof(lsl));
+    if (p != 0) {
+        rm_memcpy(&lsl,RM_PTR(void,p),sizeof(lsl));
 
         printf("  Version:             %u.%02u (configuration table %u.%02u)\n",
             lsl.lsl_major,lsl.lsl_minor,lsl.table_major,lsl.table_minor);
@@ -382,7 +354,7 @@ static void print_lsl(void) {
             printf("  Receive buffers:     %u of %u bytes\n",lsl.num_ecb,lsl.ecb_data_size);
     }
 
-    print_stats((struct odi_stats far*)get_pointer(lsl_entry[0],PROTSUP_GET_LSL_STATS,0,0,NULL),
+    print_stats(get_pointer(lsl_entry[0],PROTSUP_GET_LSL_STATS,0,0,NULL),
         lsl_counters,sizeof(lsl_counters)/sizeof(lsl_counters[0]));
 }
 
@@ -432,17 +404,18 @@ static const char *bus_str(uint8_t b) {
     return (b < 6) ? names[b] : "not specified";
 }
 
-static void print_chain(const char *what,const struct stack_chain far *c) {
+/* v is a pointer to the pointer to the first one */
+static void print_chain(const char *what,uint32_t v) {
+    const struct stack_chain RMFAR *c = RM_PTR(const struct stack_chain,*RM_PTR(const uint32_t,v));
     unsigned int count = 0;
 
     if (c == NULL) return;
 
     printf("    %-19s",what);
-    for (;c != NULL && count < 16;count++,c = c->link) {
-        const struct stack_config far *sc = NULL;
+    for (;c != NULL && count < 16;count++,c = RM_PTR(const struct stack_chain,c->link)) {
+        const struct stack_config RMFAR *sc = NULL;
 
-        if (c->control != NULL)
-            sc = (const struct stack_config far*)get_pointer(c->control,GET_STACK_CONFIGURATION,0,0,NULL);
+        if (c->control != 0) sc = get_stack_config(c->control);
 
         if (count != 0) printf(", ");
         if (sc != NULL) print_lstr(sc->short_name);
@@ -452,14 +425,14 @@ static void print_chain(const char *what,const struct stack_chain far *c) {
 }
 
 static void print_old_chain(const char *what,uint16_t id,unsigned int board) {
-    const struct stack_config far *sc;
-    void far *ctl;
+    const struct stack_config RMFAR *sc;
+    uint32_t ctl;
 
     ctl = get_pointer(lsl_entry[0],PROTSUP_GET_PROTO_CTL_ENTRY,id,board,NULL);
-    if (ctl == NULL) return;
+    if (ctl == 0) return;
 
     printf("    %-19s",what);
-    sc = (const struct stack_config far*)get_pointer(ctl,GET_STACK_CONFIGURATION,0,0,NULL);
+    sc = get_stack_config(ctl);
     if (sc != NULL) print_lstr(sc->short_name);
     else printf("yes");
     printf("\n");
@@ -467,28 +440,28 @@ static void print_old_chain(const char *what,uint16_t id,unsigned int board) {
 
 /* which protocol stacks use the board */
 static void print_board_stacks(unsigned int board) {
-    uint8_t pid[6];
-    struct regs r;
+    const uint32_t pid = RM_FROM_PTR(low->pid);
+    union REGPACK r;
     unsigned int i,count;
 
     printf("    Protocol IDs:      ");
     for (i=count=0;i < stack_count;i++) {
-        if (stack_name[i] == NULL) continue;
+        if (!stack_present[i]) continue;
 
-        memset(pid,0,sizeof(pid));
+        memset(low->pid,0,sizeof(low->pid));
         clear_regs(&r);
-        r.ax = i;
-        r.bx = PROTSUP_GET_PID_PROTNUM_MLIDNUM;
-        r.cx = board;
-        r.es = FP_SEG((void far*)pid);
-        r.si = FP_OFF((void far*)pid);
-        entry_call(lsl_entry[0],&r);
-        if (r.ax != LSL_SUCCESSFUL) continue;
+        r.w.ax = i;
+        r.w.bx = PROTSUP_GET_PID_PROTNUM_MLIDNUM;
+        r.w.cx = board;
+        r.w.es = RM_SEG(pid);
+        r.w.si = RM_OFF(pid);
+        rm_farcall(lsl_entry[0],&r);
+        if (r.w.ax != LSL_SUCCESSFUL) continue;
 
         if (count++ != 0) printf(", ");
         print_lstr(stack_name[i]);
         printf("=");
-        print_bytes((uint8_t far*)pid,6,"");
+        print_bytes(low->pid,6,"");
     }
     printf("%s\n",count == 0 ? "none" : "");
 
@@ -499,15 +472,15 @@ static void print_board_stacks(unsigned int board) {
     }
 
     clear_regs(&r);
-    r.ax = board;
-    r.bx = PROTSUP_GET_BOUND_BOARD_INFO;
-    entry_call(lsl_entry[0],&r);
-    if (r.ax == LSL_SUCCESSFUL) {
-        uint32_t mask = ((uint32_t)r.dx << 16UL) | r.bx;
+    r.w.ax = board;
+    r.w.bx = PROTSUP_GET_BOUND_BOARD_INFO;
+    rm_farcall(lsl_entry[0],&r);
+    if (r.w.ax == LSL_SUCCESSFUL) {
+        uint32_t mask = ((uint32_t)r.w.dx << 16UL) | r.w.bx;
 
         printf("    Bound stacks:      ");
         for (i=count=0;i < stack_count && i < 32;i++) {
-            if (stack_name[i] == NULL || !(mask & (1UL << (uint32_t)i))) continue;
+            if (!stack_present[i] || !(mask & (1UL << (uint32_t)i))) continue;
             if (count++ != 0) printf(", ");
             print_lstr(stack_name[i]);
         }
@@ -516,31 +489,29 @@ static void print_board_stacks(unsigned int board) {
 
     /* must be called with interrupts disabled */
     clear_regs(&r);
-    r.bx = PROTSUP_GET_START_CHAIN;
-    r.cx = board;
-    _disable();
-    entry_call(lsl_entry[0],&r);
-    _enable();
-    if (r.ax == LSL_SUCCESSFUL) {
-        print_chain("Prescan receive:",*((struct stack_chain far* far*)MK_FP(r.es,r.si)));
-        print_chain("Prescan transmit:",*((struct stack_chain far* far*)MK_FP(r.es,r.di)));
-        print_chain("Default stacks:",*((struct stack_chain far* far*)MK_FP(r.es,r.bx)));
+    r.w.bx = PROTSUP_GET_START_CHAIN;
+    r.w.cx = board;
+    rm_farcall_cli(lsl_entry[0],&r);
+    if (r.w.ax == LSL_SUCCESSFUL) {
+        print_chain("Prescan receive:",RM_MK(r.w.es,r.w.si));
+        print_chain("Prescan transmit:",RM_MK(r.w.es,r.w.di));
+        print_chain("Default stacks:",RM_MK(r.w.es,r.w.bx));
     }
 }
 
-static void print_board(unsigned int board,void far *ctl) {
+static void print_board(unsigned int board,uint32_t ctl) {
     static struct mlid_config mc;
-    void far *p;
+    uint32_t p;
 
     /* NET.CFG and the drivers count from 1 */
     printf("  Board %u: ",board+1U);
 
     p = get_pointer(ctl,GET_MLID_CONFIGURATION,board,0,NULL);
-    if (p == NULL) {
+    if (p == 0) {
         printf("driver did not return its configuration\n");
         return;
     }
-    _fmemcpy(&mc,p,sizeof(mc));
+    rm_memcpy(&mc,RM_PTR(void,p),sizeof(mc));
     if (memcmp(mc.signature,"HardwareDriverMLID",18) != 0) {
         printf("driver returned an invalid configuration table\n");
         return;
@@ -557,7 +528,7 @@ static void print_board(unsigned int board,void far *ctl) {
     print_lstr(mc.frame_string);
     printf(" (ID %u)\n",mc.frame_id);
     printf("    Node address:      ");
-    print_bytes((uint8_t far*)mc.node_address,6,":");
+    print_bytes(mc.node_address,6,":");
     if (mc.mode_flags & 0x8000U) printf(" (%s)",(mc.mode_flags & 0x4000U) ? "noncanonical" : "canonical");
     printf("\n");
 
@@ -590,20 +561,20 @@ static void print_board(unsigned int board,void far *ctl) {
     printf("    State:             %s\n",(mc.sharing_flags & 1U) ? "shut down" : "active");
 
     print_board_stacks(board);
-    print_stats((struct odi_stats far*)get_pointer(ctl,GET_MLID_STATISTICS,board,0,NULL),
+    print_stats(get_pointer(ctl,GET_MLID_STATISTICS,board,0,NULL),
         mlid_counters,sizeof(mlid_counters)/sizeof(mlid_counters[0]));
 }
 
 static void print_boards(void) {
     unsigned int i,count = 0;
     uint16_t status;
-    void far *ctl;
+    uint32_t ctl;
 
     for (i=0;i < MAX_BOARDS;i++) {
         if (lsl.max_boards != 0 && i >= lsl.max_boards) break;
         ctl = get_pointer(lsl_entry[0],PROTSUP_GET_MLID_CTL_ENTRY,i,0,&status);
         if (status == LSLERR_NO_MORE_ITEMS) break;
-        if (ctl != NULL) {
+        if (ctl != 0) {
             board_present[i] = 1;
             count++;
         }
@@ -614,7 +585,7 @@ static void print_boards(void) {
     for (i=0;i < board_count;i++) {
         if (!board_present[i]) continue;
         ctl = get_pointer(lsl_entry[0],PROTSUP_GET_MLID_CTL_ENTRY,i,0,NULL);
-        if (ctl != NULL) print_board(i,ctl);
+        if (ctl != 0) print_board(i,ctl);
     }
 }
 
@@ -627,43 +598,44 @@ static const char *stack_counters[] = {
 };
 
 static void find_stacks(void) {
-    const struct stack_config far *sc;
+    const struct stack_config RMFAR *sc;
     uint16_t status;
-    void far *ctl;
+    uint32_t ctl;
     unsigned int i;
 
     for (i=0;i < MAX_STACKS;i++) {
         if (lsl.max_stacks != 0 && i >= lsl.max_stacks) break;
         ctl = get_pointer(lsl_entry[0],PROTSUP_GET_PROTO_CTL_ENTRY,i,0,&status);
         if (status == LSLERR_NO_MORE_ITEMS) break;
-        if (ctl != NULL) {
-            sc = (const struct stack_config far*)get_pointer(ctl,GET_STACK_CONFIGURATION,0,0,NULL);
-            stack_name[i] = (sc != NULL && sc->short_name != NULL) ? sc->short_name : (uint8_t far*)"\x01?";
+        if (ctl != 0) {
+            sc = get_stack_config(ctl);
+            stack_name[i] = (sc != NULL) ? sc->short_name : 0;
+            stack_present[i] = 1;
         }
         stack_count = i + 1;
     }
 }
 
 static void print_stacks(void) {
-    const struct stack_config far *sc;
+    const struct stack_config RMFAR *sc;
     unsigned int i,count = 0;
-    void far *ctl;
+    uint32_t ctl;
 
     for (i=0;i < stack_count;i++) {
-        if (stack_name[i] != NULL) count++;
+        if (stack_present[i]) count++;
     }
 
     printf("\nProtocol stacks: %u\n",count);
     for (i=0;i < stack_count;i++) {
-        if (stack_name[i] == NULL) continue;
+        if (!stack_present[i]) continue;
         ctl = get_pointer(lsl_entry[0],PROTSUP_GET_PROTO_CTL_ENTRY,i,0,NULL);
-        if (ctl == NULL) continue;
+        if (ctl == 0) continue;
 
         printf("  Stack ID %u: ",i);
         print_lstr(stack_name[i]);
         printf("\n");
 
-        sc = (const struct stack_config far*)get_pointer(ctl,GET_STACK_CONFIGURATION,0,0,NULL);
+        sc = get_stack_config(ctl);
         if (sc != NULL) {
             printf("    Description:       ");
             print_lstr(sc->long_name);
@@ -671,7 +643,7 @@ static void print_stacks(void) {
             printf("    Version:           %u.%02u\n",sc->stack_major,sc->stack_minor);
         }
 
-        print_stats((struct odi_stats far*)get_pointer(ctl,GET_STACK_STATISTICS,0,0,NULL),
+        print_stats(get_pointer(ctl,GET_STACK_STATISTICS,0,0,NULL),
             stack_counters,sizeof(stack_counters)/sizeof(stack_counters[0]));
     }
 }
@@ -681,17 +653,17 @@ static void print_stacks(void) {
 static void print_config(void) {
     static char path[130];
     static char line[256];
-    struct regs r;
+    union REGPACK r;
     char *s,*e;
     FILE *fp;
 
     path[0] = 0;
-    if (lsl_entry[1] != NULL) {
+    if (lsl_entry[1] != 0) {
         clear_regs(&r);
-        r.bx = GENSERV_GET_NETCFG_PATH;
-        entry_call(lsl_entry[1],&r);
-        if (r.ax == LSL_SUCCESSFUL) {
-            _fstrncpy(path,(char far*)MK_FP(r.ds,r.dx),sizeof(path)-1);
+        r.w.bx = GENSERV_GET_NETCFG_PATH;
+        rm_farcall(lsl_entry[1],&r);
+        if (r.w.ax == LSL_SUCCESSFUL) {
+            rm_strncpy(path,RM_PTR(char,RM_MK(r.w.ds,r.w.dx)),sizeof(path)-1);
             path[sizeof(path)-1] = 0;
         }
     }
@@ -720,63 +692,63 @@ static void print_config(void) {
 /*------------------------------------------------------------------------------------------------*/
 
 static void print_ipx(void) {
-    void far *entry;
-    uint8_t addr[10];
+    const uint32_t addr = RM_FROM_PTR(low->ipx_addr);
+    uint32_t entry;
     union REGPACK r;
-    struct regs c;
 
     memset(&r,0,sizeof(r));
     r.w.ax = 0x7A00;
-    intr(0x2F,&r);
+    rm_intr(0x2F,&r);
     if (r.h.al != 0xFF) {
         printf("  IPX:                 no\n");
         return;
     }
-    entry = MK_FP(r.w.es,r.w.di);
+    entry = RM_MK(r.w.es,r.w.di);
 
     /* IPXGetInternetworkAddress */
-    memset(addr,0,sizeof(addr));
-    clear_regs(&c);
-    c.bx = 0x0009;
-    c.es = FP_SEG((void far*)addr);
-    c.si = FP_OFF((void far*)addr);
-    entry_call(entry,&c);
-    printf("  IPX:                 yes, entry point %Fp, network ",entry);
-    print_bytes((uint8_t far*)addr,4,"");
+    memset(low->ipx_addr,0,sizeof(low->ipx_addr));
+    clear_regs(&r);
+    r.w.bx = 0x0009;
+    r.w.es = RM_SEG(addr);
+    r.w.si = RM_OFF(addr);
+    rm_farcall(entry,&r);
+    printf("  IPX:                 yes, entry point " RM_FMT ", network ",RM_ARG(entry));
+    print_bytes(low->ipx_addr,4,"");
     printf(" node ");
-    print_bytes((uint8_t far*)(addr+4),6,"");
+    print_bytes(low->ipx_addr+4,6,"");
     printf("\n");
 
     /* SPXInitialize, which is only an installation check */
-    clear_regs(&c);
-    c.bx = 0x0010;
-    c.ax = 0x0000;
-    entry_call(entry,&c);
-    if ((c.ax & 0xFF) == 0xFF)
+    clear_regs(&r);
+    r.w.bx = 0x0010;
+    r.w.ax = 0x0000;
+    rm_farcall(entry,&r);
+    if ((r.w.ax & 0xFF) == 0xFF)
         printf("  SPX:                 version %u.%02u, %u of %u connections free\n",
-            c.bx >> 8,c.bx & 0xFF,c.dx,c.cx);
+            r.w.bx >> 8,r.w.bx & 0xFF,r.w.dx,r.w.cx);
     else
         printf("  SPX:                 no\n");
 }
 
 static void print_netware(void) {
-    static char env[41];
+    const uint32_t p_env = RM_FROM_PTR(low->env);
+    char *env = low->env;
     union REGPACK r;
 
     /* VLM.EXE (NetWare DOS Requester) */
     memset(&r,0,sizeof(r));
     r.w.ax = 0x7A20;
-    intr(0x2F,&r);
+    rm_intr(0x2F,&r);
     if (r.w.ax == 0x0000)
-        printf("  NetWare requester:   VLM, entry point %Fp\n",MK_FP(r.w.es,r.w.bx));
+        printf("  NetWare requester:   VLM, entry point " RM_FMT "\n",r.w.es,r.w.bx);
 
     /* NETX, and the requester emulating it. DOS itself does not know this function and leaves the buffer alone. */
-    memset(env,0,sizeof(env));
+    memset(low->env,0,sizeof(low->env));
     memset(&r,0,sizeof(r));
     r.w.ax = 0xEA01;
-    r.w.es = FP_SEG((void far*)env);
-    r.w.di = FP_OFF((void far*)env);
-    intr(0x21,&r);
+    r.w.es = RM_SEG(p_env);
+    r.w.di = RM_OFF(p_env);
+    rm_intr(0x21,&r);
     if (env[0] != 0) {
         const char *s = env;
         const char *end = env + 40;
@@ -785,7 +757,7 @@ static void print_netware(void) {
         /* operating system, version, hardware type, short hardware type */
         while (s < end && *s != 0) {
             printf(" \"");
-            print_str((const char far*)s,end-s);
+            print_str(s,end-s);
             printf("\"");
             s += strlen(s) + 1;
         }
@@ -797,24 +769,24 @@ static void print_netware(void) {
 }
 
 static void print_packet_drivers(void) {
-    unsigned char far *p;
     union REGPACK r;
     unsigned int i;
+    uint32_t v;
 
     /* ODIPKT and others provide the packet driver interface on top of ODI */
     for (i=0x60;i <= 0x80;i++) {
-        p = *((unsigned char far* far*)MK_FP(0,i * 4U));
-        if (p == NULL || FP_OFF(p) > 0xFFF0U) continue;
-        if (_fmemcmp(p+3,"PKT DRVR",8) != 0) continue;
+        v = RM_VECTOR(i);
+        if (v == 0 || RM_OFF(v) > 0xFFF0U) continue;
+        if (rm_memcmp(RM_PTR(const unsigned char,v)+3,"PKT DRVR",8) != 0) continue;
 
         printf("  Packet driver:       INT %02Xh",i);
 
         memset(&r,0,sizeof(r));
         r.w.ax = 0x01FF; /* driver_info */
-        intr(i,&r);
+        rm_intr(i,&r);
         if (!(r.w.flags & 1/*CF*/)) {
             printf(", class %u, \"",r.h.ch);
-            print_str((const char far*)MK_FP(r.w.ds,r.w.si),40);
+            print_str(RM_PTR(const char,RM_MK(r.w.ds,r.w.si)),40);
             printf("\"");
         }
         printf("\n");
@@ -838,7 +810,15 @@ int main(int argc,char **argv) {
         return 1;
     }
 
-    if (*((uint32_t far*)MK_FP(0,0x2F*4)) == 0UL) {
+#if TARGET_MSDOS == 32
+    low = (struct odi_low*)rm_alloc(sizeof(*low));
+    if (low == NULL) {
+        printf("Not enough memory below 1MB\n");
+        return 1;
+    }
+#endif
+
+    if (RM_VECTOR(0x2F) == 0) {
         printf("No INT 2Fh handler, this version of DOS is too old\n");
         return 1;
     }
