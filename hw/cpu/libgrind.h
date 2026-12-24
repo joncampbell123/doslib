@@ -25,10 +25,14 @@ typedef uint16_t		grind_seg_t;
 typedef uint16_t		grind_imm_t;
 #endif
 
+/* NTS: Use GRIND_PTR to write anything larger than a byte to the buffer. A pointer without it is near in the tiny, small,
+ *      and medium memory models, and writes to the wrong segment. */
 #ifdef GRIND_FAR
+# define GRIND_PTR		far
 typedef unsigned char far*	grind_buf_ptr_t;
 # define GRIND_RET_INS		(0xCB) /* RETF */
 #else
+# define GRIND_PTR
 typedef unsigned char*		grind_buf_ptr_t;
 # define GRIND_RET_INS		(0xC3) /* RET */
 #endif
@@ -108,7 +112,7 @@ static inline grind_buf_ptr_t grind_buf_w__mov_Add_const(grind_buf_ptr_t w,unsig
 		*w++ = 0x81;		// ADD reg,const
 		*w++ = (3 << 6) + (0/*ADD*/ << 3) + reg;	// mod=3 reg=0 r/m=reg
 	}
-	*((grind_imm_t*)w) = c; w += sizeof(grind_imm_t);
+	*((grind_imm_t GRIND_PTR*)w) = c; w += sizeof(grind_imm_t);
 	return w;
 }
 
@@ -122,7 +126,7 @@ static inline grind_buf_ptr_t grind_buf_w__mov_Sub_const(grind_buf_ptr_t w,unsig
 		*w++ = 0x81;		// SUB reg,const
 		*w++ = (3 << 6) + (5/*SUB*/ << 3) + reg;	// mod=3 reg=0 r/m=reg
 	}
-	*((grind_imm_t*)w) = c; w += sizeof(grind_imm_t);
+	*((grind_imm_t GRIND_PTR*)w) = c; w += sizeof(grind_imm_t);
 	return w;
 }
 
@@ -136,7 +140,7 @@ static inline grind_buf_ptr_t grind_buf_w__or_Reg_const(grind_buf_ptr_t w,unsign
 		*w++ = 0x81;		// OR reg,const
 		*w++ = (3 << 6) + (1/*OR*/ << 3) + reg;		// mod=3 reg=0 r/m=reg
 	}
-	*((grind_imm_t*)w) = c; w += sizeof(grind_imm_t);
+	*((grind_imm_t GRIND_PTR*)w) = c; w += sizeof(grind_imm_t);
 	return w;
 }
 
@@ -150,7 +154,7 @@ static inline grind_buf_ptr_t grind_buf_w__and_Reg_const(grind_buf_ptr_t w,unsig
 		*w++ = 0x81;		// AND reg,const
 		*w++ = (3 << 6) + (4/*AND*/ << 3) + reg;	// mod=3 reg=0 r/m=reg
 	}
-	*((grind_imm_t*)w) = c; w += sizeof(grind_imm_t);
+	*((grind_imm_t GRIND_PTR*)w) = c; w += sizeof(grind_imm_t);
 	return w;
 }
 
@@ -158,7 +162,7 @@ static inline grind_buf_ptr_t grind_buf_w__and_Reg_const(grind_buf_ptr_t w,unsig
 static inline grind_buf_ptr_t grind_buf_w__mov_Reg_const(grind_buf_ptr_t w,unsigned char reg,unsigned int c) {
 	if (reg >= 8) return w;
 	*w++ = 0xB8 + (reg&7);
-	*((grind_imm_t*)w) = c; w += sizeof(grind_imm_t);
+	*((grind_imm_t GRIND_PTR*)w) = c; w += sizeof(grind_imm_t);
 	return w;
 }
 
@@ -169,7 +173,7 @@ static inline grind_buf_ptr_t grind_buf_w__mov_Reg16_const(grind_buf_ptr_t w,uns
 	*w++ = 0x66;		// 32-bit data, override to 16-bit
 #endif
 	*w++ = 0xB8 + (reg&7);
-	*((uint16_t*)w) = c; w += sizeof(uint16_t);
+	*((uint16_t GRIND_PTR*)w) = c; w += sizeof(uint16_t);
 	return w;
 }
 
@@ -215,7 +219,7 @@ static inline grind_buf_ptr_t grind_buf_w__mov_memoff_from_reg(grind_buf_ptr_t w
 		*w++ = (0 << 6) + (reg << 3) + (6);	// mod=0 reg=reg r/m=6 16-bit encoding
 #endif
 	}
-	*((grind_off_t*)w) = o; w += sizeof(grind_off_t);
+	*((grind_off_t GRIND_PTR*)w) = o; w += sizeof(grind_off_t);
 	return w;
 }
 
