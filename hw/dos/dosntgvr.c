@@ -56,6 +56,7 @@ unsigned int ntvdm_dosntast_getversionex(OSVERSIONINFO *ovi) {
 		__asm {
 			.386p
 			push	ds
+			push	ebx
 			push	esi
 			push	ecx
 			mov	ebx,DOSNTAST_GETVERSIONEX
@@ -67,6 +68,7 @@ unsigned int ntvdm_dosntast_getversionex(OSVERSIONINFO *ovi) {
 			xor	cx,cx
 			ntvdm_Dispatch_ins_asm_db
 			mov	retv,bx
+			pop	ecx
 			pop	esi
 			pop	ebx
 			pop	ds
