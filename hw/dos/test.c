@@ -161,7 +161,7 @@ int main(int argc,char **argv,char **envp) {
 		printf("I am also running under Sun/Oracle VirtualBox %s\n",virtualbox_version_str);
 
 	probe_dpmi();
-#if dpmi_present != 0
+#ifndef dpmi_present /* dos.h defines it as 0 for targets without DPMI, else it is a variable */
 	if (dpmi_present) {
 		printf("DPMI present:\n");
 # if TARGET_MSDOS == 16 || (TARGET_MSDOS == 32 && !defined(TARGET_WINDOWS))
@@ -213,8 +213,8 @@ int main(int argc,char **argv,char **envp) {
         else if (p[5] == 0xEA) { /* DOSBox encodes a JMP to bullshit this part */
             unsigned short s,o;
 
-            o = *((unsigned short*)(p+6));
-            s = *((unsigned short*)(p+8));
+            o = *((unsigned short far*)(p+6));
+            s = *((unsigned short far*)(p+8));
             printf("- CP/M compatibility JMP FAR to %04X:%04X\n",s,o);
         }
     }
