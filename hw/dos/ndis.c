@@ -462,9 +462,15 @@ static void scan_all_memory(void) {
     uint8_t old_link = 0xFF;
     uint16_t conv_end;
 
+#if defined(TARGET_PC98)
+    /* INT 12h is a hardware interrupt on PC-98, the BIOS data area has the size in units of 128KB, minus 1 */
+    conv_end = ((*((uint8_t far*)MK_FP(0x0000,0x0501)) & 7U) + 1U) * 0x2000U;
+    if (conv_end > 0xA000U) conv_end = 0xA000U;
+#else
     memset(&r,0,sizeof(r));
     intr(0x12,&r);
     conv_end = (r.w.ax >= 64 && r.w.ax <= 640) ? (r.w.ax << 6U) : 0xA000U;
+#endif
     scan_block(0x50,conv_end);
 
     /* drivers loaded high. only look at UMBs that DOS knows about, reading elsewhere in adapter
@@ -622,7 +628,8 @@ static const struct flagname module_function_flags[] = {
     {0,NULL}
 };
 
-/* NULL = obsolete */
+/* NULL = obsolete
+ * NTS: Microsoft's NE2000 driver has a bug, it adds the length of the frame plus 1 to "broadcast frames received" */
 static const char *mac_counters[20] = {
     "Frames received",
     "Frames with CRC error",
