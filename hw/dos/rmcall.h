@@ -129,8 +129,7 @@ static inline void rm_farcall_flags(uint32_t entry,union REGPACK *r,uint16_t fla
     rc.cs = RM_SEG(entry);
     rc.ip = RM_OFF(entry);
 
-    /* NTS: DOS/4GW does not have DPMI function 0301h, and says so. Do not trust dpmi_no_0301h == 0, probe_dpmi()
-     *      does not test it unless there is a DPMI server that real mode programs can use, too. */
+    /* DOS/4GW does not have DPMI function 0301h, and says so. This works with or without probe_dpmi(). */
     if (dpmi_no_0301h <= 0) {
         __asm {
             push    es

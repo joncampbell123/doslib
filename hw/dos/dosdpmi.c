@@ -121,7 +121,11 @@ err1:
 		dpmi_init = 1;
 
 #if TARGET_MSDOS == 32 && !defined(TARGET_OS2)
-		if (dpmi_present) {
+		/* NTS: Do not require dpmi_present here. That says whether INT 2Fh AX=1687h, the DPMI entry point for
+		 *      real mode programs, is there. DOS4/GW does not provide it, so without another DPMI server (such as
+		 *      Windows) dpmi_present == 0, and the one extender that needs this test would not be tested.
+		 *      A 32-bit DOS program has the INT 31h functions of the DOS extender either way. */
+		{
 			/* Thanks to bullshit like DOS4/GW we have to test the extender to know
 			   whether or not core routines we need are actually there or not. If they
 			   are not, then alternative workarounds are required. The primary reason
