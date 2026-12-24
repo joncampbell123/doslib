@@ -33,6 +33,7 @@ LABEL4E_EXE  = $(SUBDIR)$(HPS)label4e.$(EXEEXT)
 NDIS_EXE     = $(SUBDIR)$(HPS)ndis.$(EXEEXT)
 ODI_EXE      = $(SUBDIR)$(HPS)odi.$(EXEEXT)
 IPXCHAT_EXE  = $(SUBDIR)$(HPS)ipxchat.$(EXEEXT)
+ETHCHAT_EXE  = $(SUBDIR)$(HPS)ethchat.$(EXEEXT)
 !  endif
 ! endif
 !endif
@@ -183,7 +184,7 @@ $(SUBDIR)$(HPS)dosntast.obj: dosntast.c
 
 all: $(OMFSEGDG) lib exe
 
-exe: $(TESTSMRT_EXE) $(NTASTRM_EXE) $(TEST_EXE) $(CR3_EXE) $(TESTBEXT_EXE) $(TSTHIMEM_EXE) $(TESTEMM_EXE) $(TSTBIOM_EXE) $(LOL_EXE) $(TSTLP_EXE) $(TESTDPMI_EXE) $(INT16_EXE) $(INT16P_EXE) $(CLSGEXM1_DLM) $(CLSGEXT1_EXE) $(EXEHDMP_EXE) $(EXENEDMP_EXE) $(EXENEEXP_EXE) $(EXENERDM_EXE) $(EXELEDMP_EXE) $(EXEPEDMP_EXE) $(HEXSTDIN_EXE) $(HEXSTDI2_EXE) $(HEXSTDI6_EXE) $(ANSI_EXE) $(BLAH_EXE) $(TESTPRNB_EXE) $(TESTPRNA_EXE) $(LABELFCB_EXE) $(LABEL4E_EXE) $(NDIS_EXE) $(ODI_EXE) $(IPXCHAT_EXE) .symbolic
+exe: $(TESTSMRT_EXE) $(NTASTRM_EXE) $(TEST_EXE) $(CR3_EXE) $(TESTBEXT_EXE) $(TSTHIMEM_EXE) $(TESTEMM_EXE) $(TSTBIOM_EXE) $(LOL_EXE) $(TSTLP_EXE) $(TESTDPMI_EXE) $(INT16_EXE) $(INT16P_EXE) $(CLSGEXM1_DLM) $(CLSGEXT1_EXE) $(EXEHDMP_EXE) $(EXENEDMP_EXE) $(EXENEEXP_EXE) $(EXENERDM_EXE) $(EXELEDMP_EXE) $(EXEPEDMP_EXE) $(HEXSTDIN_EXE) $(HEXSTDI2_EXE) $(HEXSTDI6_EXE) $(ANSI_EXE) $(BLAH_EXE) $(TESTPRNB_EXE) $(TESTPRNA_EXE) $(LABELFCB_EXE) $(LABEL4E_EXE) $(NDIS_EXE) $(ODI_EXE) $(IPXCHAT_EXE) $(ETHCHAT_EXE) .symbolic
 
 lib: $(HW_DOS_LIB) .symbolic
 
@@ -679,6 +680,18 @@ $(IPXCHAT_EXE): $(HW_DOS_LIB) $(HW_DOS_LIB_DEPENDENCIES) $(SUBDIR)$(HPS)ipxchat.
 	%write tmp.cmd option stack=4096
 ! endif
 	%write tmp.cmd name $(IPXCHAT_EXE)
+	@wlink @tmp.cmd
+!endif
+
+!ifdef ETHCHAT_EXE
+$(ETHCHAT_EXE): $(HW_DOS_LIB) $(HW_DOS_LIB_DEPENDENCIES) $(SUBDIR)$(HPS)ethchat.obj
+	%write tmp.cmd option quiet system $(WLINK_CON_SYSTEM) $(WLINK_FLAGS) file $(SUBDIR)$(HPS)ethchat.obj $(HW_DOS_LIB_WLINK_LIBRARIES)
+	%write tmp.cmd option map=$(ETHCHAT_EXE).map
+! ifndef TINYMODE
+	# network drivers may run on our stack, the default is only 2KB
+	%write tmp.cmd option stack=4096
+! endif
+	%write tmp.cmd name $(ETHCHAT_EXE)
 	@wlink @tmp.cmd
 !endif
 
