@@ -62,6 +62,8 @@ if [ "$1" == "disk" ]; then
     mcopy -i test.dsk dos86s/blah.exe ::blah.exe
     mcopy -i test.dsk dos86s/labelfcb.exe ::labelfcb.exe
     mcopy -i test.dsk dos86s/label4e.exe ::label4e.exe
+    mcopy -i test.dsk dos86s/ndis.exe ::ndis.exe
+    mcopy -i test.dsk dos86s/odi.exe ::odi.exe
 fi
 
 if [[ "$1" == "build" || "$1" == "" ]]; then
